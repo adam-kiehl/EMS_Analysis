@@ -1,0 +1,1383 @@
+---
+title: "GEE Analysis of Season, Sex, and Serum Insulin"
+author: "Adam Kiehl"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: false
+params:
+  data_path: ems_dataset_continuous_censored.csv
+  output_dir: analysis_outputs
+  insulin_cutoff: 40
+  biological_insulin_max: 100000
+  use_category_definition: true
+  alpha: 0.05
+  multiplicity_adjustment: tukey
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  dpi = 300
+)
+options(scipen = 999)
+
+library(tidyverse)
+library(lubridate)
+library(geepack)
+library(emmeans)
+library(patchwork)
+library(scales)
+
+dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Analysis overview
+
+This document fits the four prespecified generalized estimating equation (GEE) models used to address the manuscript's research questions. All models:
+
+- cluster repeated observations by `AnimalID`;
+- use an independent working correlation structure;
+- use empirical sandwich standard errors;
+- include ACTH as a continuous covariate;
+- use a common complete-case population within each outcome so the corresponding season-only and interaction models analyze the same records; and
+- report estimates with 95% confidence intervals and Tukey-adjusted pairwise p-values.
+
+The four models are:
+
+1. Continuous insulin, overall season model: `log(INSULIN) ~ Season + ACTH`.
+2. Continuous insulin, season-by-sex model: `log(INSULIN) ~ Season * Sex + ACTH`.
+3. Hyperinsulinemia, overall season model: `Hyperinsulinemia ~ Season + ACTH`.
+4. Hyperinsulinemia, season-by-sex model: `Hyperinsulinemia ~ Season * Sex + ACTH`.
+
+Before modeling or plotting, records with insulin concentrations above `r params$biological_insulin_max` µIU/mL are excluded as exceeding the prespecified biological maximum. This exclusion applies consistently to all models, tables, and figures. For continuous models, exponentiated log-scale contrasts are reported as geometric mean ratios because exponentiating a difference of logarithms produces a ratio, not an absolute difference on the original scale.
+
+```{r helpers}
+format_p <- function(x) {
+  case_when(
+    is.na(x) ~ NA_character_,
+    x < 0.0001 ~ "<0.0001",
+    TRUE ~ formatC(x, format = "f", digits = 4)
+  )
+}
+
+save_table <- function(x, filename) {
+  readr::write_csv(x, file.path(params$output_dir, filename), na = "")
+  invisible(x)
+}
+
+add_significance_status <- function(x, alpha = params$alpha) {
+  x %>% mutate(
+    significance = factor(
+      if_else(p.value < alpha, "P below threshold", "P at or above threshold"),
+      levels = c("P below threshold", "P at or above threshold")
+    )
+  )
+}
+
+# Find the test-statistic column returned by emmeans. Depending on the
+# model-interface version and degrees-of-freedom handling, emmeans may call this
+# column z.ratio or t.ratio. The underlying pairwise estimate and CI are unchanged.
+add_test_statistic <- function(x) {
+  statistic_column <- intersect(c("z.ratio", "t.ratio"), names(x))
+  if (length(statistic_column) == 0) {
+    x$test_statistic <- NA_real_
+    x$statistic_type <- NA_character_
+  } else {
+    x$test_statistic <- x[[statistic_column[[1]]]]
+    x$statistic_type <- sub("\\.ratio$", "", statistic_column[[1]])
+  }
+  x
+}
+
+# Convert pairwise contrasts on the logit scale to odds ratios.
+make_or_table <- function(emm, adjust = params$multiplicity_adjustment) {
+  result <- pairs(emm, adjust = adjust) %>%
+    summary(infer = c(TRUE, TRUE), type = "link") %>%
+    as_tibble() %>%
+    add_test_statistic()
+
+  result %>%
+    transmute(
+      across(any_of(c("Sex", "Season"))),
+      contrast,
+      OR = exp(estimate),
+      CI_low = exp(lower.CL),
+      CI_high = exp(upper.CL),
+      SE_log_OR = SE,
+      test_statistic,
+      p.value,
+      p_display = format_p(p.value)
+    )
+}
+
+# For log insulin, retain pairwise differences on the natural-log scale as requested.
+make_log_difference_table <- function(emm, adjust = params$multiplicity_adjustment) {
+  result <- pairs(emm, adjust = adjust) %>%
+    summary(infer = c(TRUE, TRUE)) %>%
+    as_tibble() %>%
+    add_test_statistic()
+
+  result %>%
+    transmute(
+      across(any_of(c("Sex", "Season"))),
+      contrast,
+      log_difference = estimate,
+      CI_low = lower.CL,
+      CI_high = upper.CL,
+      SE,
+      p.value,
+      p_display = format_p(p.value),
+      geometric_mean_ratio = exp(estimate),
+      GMR_CI_low = exp(lower.CL),
+      GMR_CI_high = exp(upper.CL)
+    )
+}
+```
+
+# Data import and preparation
+
+```{r import}
+# Import source data
+raw_data <- readr::read_csv(
+  params$data_path,
+  guess_max = 100000,
+  show_col_types = FALSE
+)
+```
+
+```{r}
+library(dplyr)
+library(lubridate)
+library(tidyr)
+library(stringr)
+library(purrr)
+
+# -------------------------------------------------------------------------
+# Create an auditable version of the analysis dataset
+# -------------------------------------------------------------------------
+
+audit_data <- raw_data %>%
+  mutate(
+    .audit_row = row_number()  # Stable reference to the original row
+  ) %>%
+  rename(
+    Sex = `Patient Sex`,
+    ACTH = `ACTH BASELINE`
+  ) %>%
+  mutate(
+    Date = suppressWarnings(lubridate::mdy(SAMPLED_DATE)),
+
+    Season_before_factor = if ("air_season" %in% names(.)) {
+      as.character(.data$air_season)
+    } else {
+      case_when(
+        month(Date) %in% c(12, 1, 2) ~ "Winter",
+        month(Date) %in% 3:5         ~ "Spring",
+        month(Date) %in% 6:8         ~ "Summer",
+        month(Date) %in% 9:11        ~ "Fall",
+        TRUE                         ~ NA_character_
+      )
+    },
+
+    Hyperinsulinemia_category = case_when(
+      `Insulin Cat` %in% c("Mild to Moderate", "High", "Very High") ~ 1L,
+      `Insulin Cat` == "Normal"                                     ~ 0L,
+      TRUE                                                          ~ NA_integer_
+    ),
+
+    Hyperinsulinemia_cutoff = case_when(
+      is.na(INSULIN)                  ~ NA_integer_,
+      INSULIN > params$insulin_cutoff ~ 1L,
+      TRUE                            ~ 0L
+    ),
+
+    Hyperinsulinemia = if (params$use_category_definition) {
+      Hyperinsulinemia_category
+    } else {
+      Hyperinsulinemia_cutoff
+    },
+
+    # ---------------------------------------------------------------------
+    # Stage 1: reasons a row fails the analysis_data filter
+    # ---------------------------------------------------------------------
+
+    fail_missing_AnimalID =
+      is.na(AnimalID),
+
+    fail_missing_Sex =
+      is.na(Sex),
+
+    fail_unknown_Sex =
+      !is.na(Sex) & Sex == "Unknown",
+
+    fail_missing_INSULIN =
+      is.na(INSULIN),
+
+    fail_nonfinite_INSULIN =
+      !is.na(INSULIN) & !is.finite(INSULIN),
+
+    fail_nonpositive_INSULIN =
+      !is.na(INSULIN) & is.finite(INSULIN) & INSULIN <= 0,
+
+    fail_above_biological_max =
+      !is.na(INSULIN) &
+      is.finite(INSULIN) &
+      INSULIN > params$biological_insulin_max,
+
+    passes_analysis_filter =
+      !is.na(AnimalID) &
+      !is.na(Sex) &
+      Sex != "Unknown" &
+      is.finite(INSULIN) &
+      INSULIN > 0 &
+      INSULIN <= params$biological_insulin_max,
+
+    # Assign the first failure according to the order of the original filter.
+    # The separate flags above still preserve every reason a row failed.
+    first_analysis_failure = case_when(
+      is.na(AnimalID) ~
+        "Missing AnimalID",
+
+      is.na(Sex) ~
+        "Missing Sex; Sex != 'Unknown' evaluates to NA",
+
+      Sex == "Unknown" ~
+        "Sex is 'Unknown'",
+
+      is.na(INSULIN) ~
+        "INSULIN is missing",
+
+      !is.finite(INSULIN) ~
+        "INSULIN is infinite or non-finite",
+
+      INSULIN <= 0 ~
+        "INSULIN is zero or negative",
+
+      INSULIN > params$biological_insulin_max ~
+        "INSULIN exceeds biological_insulin_max",
+
+      TRUE ~
+        NA_character_
+    ),
+
+    # Apply the same factor conversion used in analysis_data.
+    # Unexpected season strings become NA here.
+    Season = factor(
+      Season_before_factor,
+      levels = c("Winter", "Spring", "Summer", "Fall")
+    ),
+
+    Sex_factor = factor(Sex),
+    AnimalID_factor = factor(AnimalID),
+
+    log_insulin = if_else(
+      is.finite(INSULIN) & INSULIN > 0,
+      log(INSULIN),
+      NA_real_
+    )
+  ) %>%
+  mutate(
+    # ---------------------------------------------------------------------
+    # Stage 2: reasons rows passing Stage 1 fail continuous_data
+    # ---------------------------------------------------------------------
+
+    fail_continuous_log_insulin =
+      passes_analysis_filter & is.na(log_insulin),
+
+    fail_continuous_Season =
+      passes_analysis_filter & is.na(Season),
+
+    fail_continuous_Sex =
+      passes_analysis_filter & is.na(Sex_factor),
+
+    fail_continuous_ACTH =
+      passes_analysis_filter & is.na(ACTH),
+
+    fail_continuous_AnimalID =
+      passes_analysis_filter & is.na(AnimalID_factor),
+
+    passes_continuous_filter =
+      passes_analysis_filter &
+      complete.cases(
+        log_insulin,
+        Season,
+        Sex_factor,
+        ACTH,
+        AnimalID_factor
+      ),
+
+    first_continuous_failure = case_when(
+      !passes_analysis_filter ~
+        NA_character_,
+
+      is.na(log_insulin) ~
+        "Missing log_insulin",
+
+      is.na(Season) & is.na(Season_before_factor) ~
+        "Season is missing",
+
+      is.na(Season) & !is.na(Season_before_factor) ~
+        paste0(
+          "Season value not in expected levels: ",
+          as.character(Season_before_factor)
+        ),
+
+      is.na(Sex_factor) ~
+        "Sex is missing after factor conversion",
+
+      is.na(ACTH) ~
+        "ACTH is missing",
+
+      is.na(AnimalID_factor) ~
+        "AnimalID is missing after factor conversion",
+
+      TRUE ~
+        NA_character_
+    ),
+
+    # ---------------------------------------------------------------------
+    # Stage 2: reasons rows passing Stage 1 fail binary_data
+    # ---------------------------------------------------------------------
+
+    fail_binary_Hyperinsulinemia =
+      passes_analysis_filter & is.na(Hyperinsulinemia),
+
+    fail_binary_Season =
+      passes_analysis_filter & is.na(Season),
+
+    fail_binary_Sex =
+      passes_analysis_filter & is.na(Sex_factor),
+
+    fail_binary_ACTH =
+      passes_analysis_filter & is.na(ACTH),
+
+    fail_binary_AnimalID =
+      passes_analysis_filter & is.na(AnimalID_factor),
+
+    passes_binary_filter =
+      passes_analysis_filter &
+      complete.cases(
+        Hyperinsulinemia,
+        Season,
+        Sex_factor,
+        ACTH,
+        AnimalID_factor
+      ),
+
+    first_binary_failure = case_when(
+      !passes_analysis_filter ~
+        NA_character_,
+
+      is.na(Hyperinsulinemia) &
+        params$use_category_definition ~
+        "Hyperinsulinemia is missing under category definition",
+
+      is.na(Hyperinsulinemia) &
+        !params$use_category_definition ~
+        "Hyperinsulinemia is missing under cutoff definition",
+
+      is.na(Season) & is.na(Season_before_factor) ~
+        "Season is missing",
+
+      is.na(Season) & !is.na(Season_before_factor) ~
+        paste0(
+          "Season value not in expected levels: ",
+          as.character(Season_before_factor)
+        ),
+
+      is.na(Sex_factor) ~
+        "Sex is missing after factor conversion",
+
+      is.na(ACTH) ~
+        "ACTH is missing",
+
+      is.na(AnimalID_factor) ~
+        "AnimalID is missing after factor conversion",
+
+      TRUE ~
+        NA_character_
+    )
+  )
+
+
+# -------------------------------------------------------------------------
+# 1. Overall row-retention report
+# -------------------------------------------------------------------------
+
+retention_report <- tibble(
+  stage = c(
+    "Raw data",
+    "analysis_data",
+    "continuous_data",
+    "binary_data"
+  ),
+  rows_retained = c(
+    nrow(audit_data),
+    sum(audit_data$passes_analysis_filter, na.rm = TRUE),
+    sum(audit_data$passes_continuous_filter, na.rm = TRUE),
+    sum(audit_data$passes_binary_filter, na.rm = TRUE)
+  )
+) %>%
+  mutate(
+    rows_dropped_from_previous = c(
+      NA_integer_,
+      rows_retained[1] - rows_retained[2],
+      rows_retained[2] - rows_retained[3],
+      rows_retained[2] - rows_retained[4]
+    ),
+    percent_of_raw_retained = round(
+      100 * rows_retained / first(rows_retained),
+      2
+    )
+  )
+
+print(retention_report)
+
+
+# -------------------------------------------------------------------------
+# 2. Mutually exclusive first-failure counts
+#    These counts add up to the number of rows dropped at each stage.
+# -------------------------------------------------------------------------
+
+analysis_first_failure_report <- audit_data %>%
+  filter(!passes_analysis_filter) %>%
+  count(first_analysis_failure, name = "rows", sort = TRUE) %>%
+  mutate(
+    percent_of_analysis_exclusions = round(
+      100 * rows / sum(rows),
+      2
+    )
+  )
+
+continuous_first_failure_report <- audit_data %>%
+  filter(passes_analysis_filter, !passes_continuous_filter) %>%
+  count(first_continuous_failure, name = "rows", sort = TRUE) %>%
+  mutate(
+    percent_of_continuous_exclusions = round(
+      100 * rows / sum(rows),
+      2
+    )
+  )
+
+binary_first_failure_report <- audit_data %>%
+  filter(passes_analysis_filter, !passes_binary_filter) %>%
+  count(first_binary_failure, name = "rows", sort = TRUE) %>%
+  mutate(
+    percent_of_binary_exclusions = round(
+      100 * rows / sum(rows),
+      2
+    )
+  )
+
+print(analysis_first_failure_report)
+print(continuous_first_failure_report)
+print(binary_first_failure_report)
+
+
+# -------------------------------------------------------------------------
+# 3. All-failure counts
+#    A row can appear in multiple categories, so these counts may exceed
+#    the total number of rows excluded.
+# -------------------------------------------------------------------------
+
+all_failure_report <- audit_data %>%
+  summarise(
+    `Analysis: missing AnimalID` =
+      sum(fail_missing_AnimalID, na.rm = TRUE),
+
+    `Analysis: missing Sex` =
+      sum(fail_missing_Sex, na.rm = TRUE),
+
+    `Analysis: Sex is Unknown` =
+      sum(fail_unknown_Sex, na.rm = TRUE),
+
+    `Analysis: missing INSULIN` =
+      sum(fail_missing_INSULIN, na.rm = TRUE),
+
+    `Analysis: non-finite INSULIN` =
+      sum(fail_nonfinite_INSULIN, na.rm = TRUE),
+
+    `Analysis: INSULIN <= 0` =
+      sum(fail_nonpositive_INSULIN, na.rm = TRUE),
+
+    `Analysis: INSULIN above biological maximum` =
+      sum(fail_above_biological_max, na.rm = TRUE),
+
+    `Continuous: missing log_insulin` =
+      sum(fail_continuous_log_insulin, na.rm = TRUE),
+
+    `Continuous: missing or invalid Season` =
+      sum(fail_continuous_Season, na.rm = TRUE),
+
+    `Continuous: missing Sex` =
+      sum(fail_continuous_Sex, na.rm = TRUE),
+
+    `Continuous: missing ACTH` =
+      sum(fail_continuous_ACTH, na.rm = TRUE),
+
+    `Continuous: missing AnimalID` =
+      sum(fail_continuous_AnimalID, na.rm = TRUE),
+
+    `Binary: missing Hyperinsulinemia` =
+      sum(fail_binary_Hyperinsulinemia, na.rm = TRUE),
+
+    `Binary: missing or invalid Season` =
+      sum(fail_binary_Season, na.rm = TRUE),
+
+    `Binary: missing Sex` =
+      sum(fail_binary_Sex, na.rm = TRUE),
+
+    `Binary: missing ACTH` =
+      sum(fail_binary_ACTH, na.rm = TRUE),
+
+    `Binary: missing AnimalID` =
+      sum(fail_binary_AnimalID, na.rm = TRUE)
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "exclusion_reason",
+    values_to = "rows"
+  ) %>%
+  arrange(desc(rows))
+
+print(all_failure_report, n = Inf)
+
+
+# -------------------------------------------------------------------------
+# 4. Check unexpected Season values that become NA during factor conversion
+# -------------------------------------------------------------------------
+
+unexpected_season_report <- audit_data %>%
+  filter(
+    passes_analysis_filter,
+    !is.na(Season_before_factor),
+    is.na(Season)
+  ) %>%
+  count(Season_before_factor, name = "rows", sort = TRUE)
+
+print(unexpected_season_report, n = Inf)
+
+
+# -------------------------------------------------------------------------
+# 5. Check source values responsible for missing category-defined outcomes
+# -------------------------------------------------------------------------
+
+insulin_category_report <- audit_data %>%
+  filter(
+    passes_analysis_filter,
+    is.na(Hyperinsulinemia_category)
+  ) %>%
+  count(`Insulin Cat`, name = "rows", sort = TRUE, .drop = FALSE)
+
+print(insulin_category_report, n = Inf)
+
+
+# -------------------------------------------------------------------------
+# 6. Row-level report for every excluded row
+# -------------------------------------------------------------------------
+
+# excluded_rows_report <- audit_data %>%
+#   filter(
+#     !passes_analysis_filter |
+#       !passes_continuous_filter |
+#       !passes_binary_filter
+#   ) %>%
+#   transmute(
+#     .audit_row,
+#     AnimalID,
+#     SAMPLED_DATE,
+#     Date,
+#     Sex,
+#     INSULIN,
+#     ACTH,
+#     `Insulin Cat`,
+#     Season_source_value = Season_before_factor,
+#     analysis_status = if_else(
+#       passes_analysis_filter,
+#       "Retained",
+#       "Dropped"
+#     ),
+#     analysis_reason = first_analysis_failure,
+#     continuous_status = case_when(
+#       !passes_analysis_filter ~ "Not reached",
+#       passes_continuous_filter ~ "Retained",
+#       TRUE ~ "Dropped"
+#     ),
+#     continuous_reason = first_continuous_failure,
+#     binary_status = case_when(
+#       !passes_analysis_filter ~ "Not reached",
+#       passes_binary_filter ~ "Retained",
+#       TRUE ~ "Dropped"
+#     ),
+#     binary_reason = first_binary_failure
+#   ) %>%
+#   arrange(.audit_row)
+
+# print(excluded_rows_report, n = Inf)
+
+
+# Optional: open the row-level report in the RStudio data viewer
+# View(excluded_rows_report)
+```
+
+```{r}
+continuous_data %>%
+  group_by(AnimalID) %>%
+  summarize(n = n_distinct(Sex)) %>%
+  filter(n > 1)
+```
+
+
+
+
+
+```{r prepare-data}
+# Create analysis variables
+analysis_data <- raw_data %>%
+  rename(
+    Sex = `Patient Sex`,
+    ACTH = `ACTH BASELINE`
+  ) %>%
+  mutate(
+    Date = suppressWarnings(lubridate::mdy(SAMPLED_DATE)),
+    # If air_season exists, use it. Otherwise derive meteorological season.
+    Season = if ("air_season" %in% names(.)) {
+      as.character(.data$air_season)
+    } else {
+      case_when(
+        month(Date) %in% c(12, 1, 2) ~ "Winter",
+        month(Date) %in% 3:5 ~ "Spring",
+        month(Date) %in% 6:8 ~ "Summer",
+        month(Date) %in% 9:11 ~ "Fall",
+        TRUE ~ NA_character_
+      )
+    },
+    Hyperinsulinemia_category = case_when(
+      `Insulin Cat` %in% c("Mild to Moderate", "High", "Very High") ~ 1L,
+      `Insulin Cat` == "Normal" ~ 0L,
+      TRUE ~ NA_integer_
+    ),
+    Hyperinsulinemia_cutoff = case_when(
+      is.na(INSULIN) ~ NA_integer_,
+      INSULIN > params$insulin_cutoff ~ 1L,
+      TRUE ~ 0L
+    ),
+    Hyperinsulinemia = if (params$use_category_definition) {
+      Hyperinsulinemia_category
+    } else {
+      Hyperinsulinemia_cutoff
+    }
+  ) %>%
+  filter(
+    !is.na(AnimalID),
+    Sex != "Unknown",
+    is.finite(INSULIN),
+    INSULIN > 0,
+    INSULIN <= params$biological_insulin_max
+  ) %>%
+  mutate(
+    # Levels are explicit for reproducible tables, plot ordering, and contrasts.
+    # Modify these labels only if the source data uses different exact strings.
+    Season = factor(Season, levels = c("Winter", "Spring", "Summer", "Fall")),
+    Sex = factor(Sex),
+    AnimalID = factor(AnimalID),
+    log_insulin = log(INSULIN)
+  ) %>%
+  arrange(AnimalID, Date)
+```
+
+
+
+```{r model-datasets}
+# ACTH is included in every model.
+continuous_data <- analysis_data %>%
+  filter(complete.cases(log_insulin, Season, Sex, ACTH, AnimalID)) %>%
+  droplevels() %>%
+  arrange(AnimalID, Date)
+
+binary_data <- analysis_data %>%
+  filter(complete.cases(Hyperinsulinemia, Season, Sex, ACTH, AnimalID)) %>%
+  droplevels() %>%
+  arrange(AnimalID, Date)
+
+print(paste0("The dataset contains ", nrow(continuous_data), " observations from ", n_distinct(continuous_data$AnimalID), " distinct animals"))
+```
+
+# GEE models
+
+## Model 1: ACTH-adjusted continuous insulin by season
+
+```{r model-1}
+fit_continuous_season <- geeglm(
+  log_insulin ~ Season + ACTH,
+  id = AnimalID,
+  data = continuous_data,
+  family = gaussian(link = "identity"),
+  corstr = "independence",
+  std.err = "san.se",
+  control = geese.control(epsilon = 1e-4)
+)
+summary(fit_continuous_season)
+```
+
+## Model 2: ACTH-adjusted continuous insulin by season and sex
+
+```{r model-2}
+fit_continuous_interaction <- geeglm(
+  log_insulin ~ Season * Sex + ACTH,
+  id = AnimalID,
+  data = continuous_data,
+  family = gaussian(link = "identity"),
+  corstr = "independence",
+  std.err = "san.se",
+  control = geese.control(epsilon = 1e-4)
+)
+summary(fit_continuous_interaction)
+```
+
+## Model 3: ACTH-adjusted hyperinsulinemia by season
+
+```{r model-3}
+fit_binary_season <- geeglm(
+  Hyperinsulinemia ~ Season + ACTH,
+  id = AnimalID,
+  data = binary_data,
+  family = binomial(link = "logit"),
+  corstr = "independence",
+  std.err = "san.se",
+  control = geese.control(epsilon = 1e-4)
+)
+summary(fit_binary_season)
+```
+
+## Model 4: ACTH-adjusted hyperinsulinemia by season and sex
+
+```{r model-4}
+fit_binary_interaction <- geeglm(
+  Hyperinsulinemia ~ Season * Sex + ACTH,
+  id = AnimalID,
+  data = binary_data,
+  family = binomial(link = "logit"),
+  corstr = "independence",
+  std.err = "san.se",
+  control = geese.control(epsilon = 1e-4)
+)
+summary(fit_binary_interaction)
+```
+
+# Manuscript result tables
+
+## Tables A-C: continuous estimated marginal means
+
+```{r table-continuous-means}
+make_geometric_mean_table <- function(emm) {
+  summary(emm, infer = c(TRUE, FALSE)) %>%
+    as_tibble() %>%
+    transmute(
+      across(any_of(c("Season", "Sex"))),
+      log_mean = emmean,
+      log_CI_low = lower.CL,
+      log_CI_high = upper.CL,
+      geometric_mean = exp(emmean),
+      geometric_mean_CI_low = exp(lower.CL),
+      geometric_mean_CI_high = exp(upper.CL)
+    )
+}
+
+emm_log_marginal_season <- emmeans(fit_continuous_interaction, ~Season)
+emm_log_marginal_sex <- emmeans(fit_continuous_interaction, ~Sex)
+emm_log_season_sex <- emmeans(fit_continuous_interaction, ~ Season * Sex)
+
+table_log_marginal_season <- make_geometric_mean_table(emm_log_marginal_season)
+table_log_marginal_sex <- make_geometric_mean_table(emm_log_marginal_sex)
+table_log_season_sex <- make_geometric_mean_table(emm_log_season_sex)
+
+table_log_marginal_season
+table_log_marginal_sex
+table_log_season_sex
+
+save_table(table_log_marginal_season, "table_adjusted_geometric_mean_insulin_by_season.csv")
+save_table(table_log_marginal_sex, "table_adjusted_geometric_mean_insulin_by_sex.csv")
+save_table(table_log_season_sex, "table_adjusted_geometric_mean_insulin_by_season_sex.csv")
+```
+
+## Table D: pairwise log-insulin differences by season
+
+```{r table-log-season}
+emm_log_season <- emmeans(fit_continuous_season, ~Season)
+table_log_season <- make_log_difference_table(emm_log_season)
+table_log_season
+save_table(table_log_season, "table_pairwise_log_insulin_season.csv")
+```
+
+## Tables E-F: pairwise log-insulin differences from the interaction model
+
+```{r table-continuous-interaction-contrasts}
+emm_log_season_within_sex <- emmeans(fit_continuous_interaction, ~ Season | Sex)
+emm_log_sex_within_season <- emmeans(fit_continuous_interaction, ~ Sex | Season)
+
+table_log_season_within_sex <- make_log_difference_table(emm_log_season_within_sex)
+table_log_sex_within_season <- make_log_difference_table(emm_log_sex_within_season)
+
+table_log_season_within_sex
+table_log_sex_within_season
+
+save_table(
+  table_log_season_within_sex,
+  "table_pairwise_log_insulin_season_within_sex.csv"
+)
+save_table(
+  table_log_sex_within_season,
+  "table_pairwise_log_insulin_sex_within_season.csv"
+)
+```
+
+## Table G: pairwise seasonal odds ratios
+
+```{r table-or-season}
+emm_or_season <- emmeans(
+  fit_binary_season,
+  ~Season,
+  type = "link"
+)
+
+table_or_season <- make_or_table(emm_or_season)
+
+table_or_season
+save_table(table_or_season, "table_pairwise_OR_season.csv")
+```
+
+## Tables H-I: pairwise odds ratios from the interaction model
+
+```{r table-or-season-within-sex}
+emm_or_season_within_sex <- emmeans(
+  fit_binary_interaction,
+  ~ Season | Sex,
+  type = "link"
+)
+
+table_or_season_within_sex <- make_or_table(emm_or_season_within_sex)
+
+table_or_season_within_sex
+save_table(
+  table_or_season_within_sex,
+  "table_pairwise_OR_season_within_sex.csv"
+)
+```
+
+```{r table-or-sex-within-season}
+emm_or_sex_within_season <- emmeans(
+  fit_binary_interaction,
+  ~ Sex | Season,
+  type = "link"
+)
+
+table_or_sex_within_season <- make_or_table(emm_or_sex_within_season)
+
+table_or_sex_within_season
+save_table(
+  table_or_sex_within_season,
+  "table_pairwise_OR_sex_within_season.csv"
+)
+```
+
+# Manuscript figures
+
+## Figure 1: pairwise adjusted log-insulin differences by season
+
+```{r figure-1, fig.height=5}
+fig1_data <- table_log_season %>%
+  add_significance_status() %>%
+  mutate(contrast = fct_reorder(contrast, log_difference))
+
+figure_1 <- ggplot(
+  fig1_data,
+  aes(x = log_difference, y = contrast, shape = significance)
+) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey45") +
+  geom_errorbarh(aes(xmin = CI_low, xmax = CI_high), height = 0.15) +
+  geom_point(size = 3) +
+  scale_shape_manual(values = c(
+    "P below threshold" = 16,
+    "P at or above threshold" = 1
+  )) +
+  labs(
+    x = "Adjusted difference in mean log insulin (95% CI)",
+    y = NULL,
+    shape = NULL,
+    title = "Figure 1. Pairwise seasonal differences in log insulin"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+figure_1
+ggsave(
+  file.path(params$output_dir, "Figure_1_log_insulin_season_contrasts.png"),
+  figure_1,
+  width = 8.5, height = 5, dpi = 600
+)
+```
+
+## Figure 2: observed insulin distributions as violin plots
+
+```{r figure-2-data}
+figure_2_data <- analysis_data %>%
+  filter(!is.na(Season), !is.na(Sex), is.finite(INSULIN), INSULIN > 0) %>%
+  group_by(Season, Sex) %>%
+  mutate(group_n = n()) %>%
+  ungroup()
+
+figure_2_labels <- figure_2_data %>%
+  group_by(Season, Sex) %>%
+  summarize(
+    group_n = first(group_n),
+    median_insulin = median(INSULIN),
+    # Put n just above the observed violin. The visible plot range is determined
+    # from all observations rather than truncating the underlying distributions.
+    label_y = max(INSULIN),
+    .groups = "drop"
+  )
+```
+
+```{r figure-2, fig.height=10}
+figure_2a <- ggplot(
+  figure_2_data,
+  aes(x = Sex, y = INSULIN, fill = Sex)
+) +
+  geom_violin(
+    trim = TRUE,
+    scale = "width",
+    alpha = 0.50,
+    color = "grey30",
+    linewidth = 0.45
+  ) +
+  geom_boxplot(
+    width = 0.16,
+    outlier.shape = NA,
+    fill = NA,
+    color = "grey20",
+    linewidth = 0.55
+  ) +
+  geom_text(
+    data = figure_2_labels,
+    aes(x = Sex, y = median_insulin, label = sprintf("%.1f", median_insulin)),
+    inherit.aes = FALSE,
+    size = 2.7,
+    vjust = -0.55
+  ) +
+  geom_text(
+    data = figure_2_labels,
+    aes(x = Sex, y = label_y, label = paste0("n=", group_n)),
+    inherit.aes = FALSE,
+    size = 2.4,
+    vjust = -0.35
+  ) +
+  facet_grid(. ~ Season, scales = "free_x", space = "free_x") +
+  scale_fill_manual(
+    values = c("#C9DDF2", "#AFC3D5", "#E4C9DF", "#F1D2EC")
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0.03, 0.12))) +
+  labs(
+    x = NULL,
+    y = expression(paste("Insulin, ", mu, "IU/mL")),
+    tag = "A"
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    legend.position = "none",
+    panel.border = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_line(color = "grey88", linewidth = 0.4),
+    panel.grid.major.y = element_line(color = "grey88", linewidth = 0.4),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", margin = margin(b = 7)),
+    axis.text.x = element_text(size = 8, lineheight = 0.9),
+    plot.tag = element_text(face = "bold", size = 12),
+    plot.tag.position = c(0.01, 0.99),
+    plot.margin = margin(8, 10, 8, 12)
+  )
+
+figure_2b <- ggplot(
+  figure_2_data,
+  aes(x = Season, y = INSULIN, fill = Season)
+) +
+  geom_violin(
+    trim = TRUE,
+    scale = "width",
+    alpha = 0.55,
+    color = "grey30",
+    linewidth = 0.45
+  ) +
+  geom_boxplot(
+    width = 0.16,
+    outlier.shape = NA,
+    fill = NA,
+    color = "grey20",
+    linewidth = 0.55
+  ) +
+  geom_text(
+    data = figure_2_labels,
+    aes(x = Season, y = median_insulin, label = sprintf("%.1f", median_insulin)),
+    inherit.aes = FALSE,
+    size = 2.7,
+    vjust = -0.55
+  ) +
+  geom_text(
+    data = figure_2_labels,
+    aes(x = Season, y = label_y, label = paste0("n=", group_n)),
+    inherit.aes = FALSE,
+    size = 2.4,
+    vjust = -0.35
+  ) +
+  facet_grid(. ~ Sex, scales = "free_x", space = "free_x") +
+  scale_fill_manual(
+    values = c(
+      "Spring" = "#F28C89",
+      "Summer" = "#98C34A",
+      "Fall" = "#39C5C8",
+      "Winter" = "#C77BE5"
+    )
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0.03, 0.12))) +
+  labs(
+    x = NULL,
+    y = expression(paste("Insulin, ", mu, "IU/mL")),
+    tag = "B"
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    legend.position = "none",
+    panel.border = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_line(color = "grey88", linewidth = 0.4),
+    panel.grid.major.y = element_line(color = "grey88", linewidth = 0.4),
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", margin = margin(b = 7)),
+    axis.text.x = element_text(size = 8, lineheight = 0.9),
+    plot.tag = element_text(face = "bold", size = 12),
+    plot.tag.position = c(0.01, 0.99),
+    plot.margin = margin(8, 10, 8, 12)
+  )
+
+figure_2 <- figure_2a / figure_2b +
+  plot_layout(heights = c(1, 1)) +
+  plot_annotation(
+    title = "Observed equine serum insulin distributions by Sex and season"
+  )
+
+figure_2
+
+ggsave(
+  file.path(params$output_dir, "Figure_2_insulin_violin_plots.png"),
+  figure_2,
+  width = 11,
+  height = 10,
+  dpi = 600
+)
+```
+
+## Figure 3: pairwise seasonal odds ratios
+
+```{r figure-3, fig.height=5}
+fig3_data <- table_or_season %>%
+  add_significance_status() %>%
+  mutate(contrast = fct_reorder(contrast, OR))
+
+figure_3 <- ggplot(
+  fig3_data,
+  aes(x = OR, y = contrast, shape = significance)
+) +
+  geom_vline(xintercept = 1, linetype = 2, color = "grey45") +
+  geom_errorbarh(aes(xmin = CI_low, xmax = CI_high), height = 0.15) +
+  geom_point(size = 3) +
+  scale_x_log10() +
+  scale_shape_manual(values = c(
+    "P below threshold" = 16,
+    "P at or above threshold" = 1
+  )) +
+  labs(
+    x = "ACTH-adjusted odds ratio for hyperinsulinemia (95% CI)",
+    y = NULL,
+    shape = NULL,
+    title = "Figure 3. Pairwise seasonal odds ratios"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+figure_3
+ggsave(
+  file.path(params$output_dir, "Figure_3_season_OR.png"),
+  figure_3,
+  width = 8.5, height = 5, dpi = 600
+)
+```
+
+## Figure 4: triangular interaction odds-ratio heat maps
+
+```{r figure-4-data}
+# The screenshot uses these exact orders. Stop if source labels differ so that the
+# plot cannot silently place a category in the wrong row or column.
+sex_order <- c("Spayed", "Male", "Female", "Castrate")
+season_order <- c("Winter", "Summer", "Spring", "Fall")
+
+missing_sex_levels <- setdiff(sex_order, levels(binary_data$Sex))
+if (length(missing_sex_levels) > 0) {
+  stop(
+    "Figure 4 cannot be matched because these Sex levels are absent: ",
+    paste(missing_sex_levels, collapse = ", ")
+  )
+}
+
+# Split emmeans contrast labels into the first and second named levels. For an
+# emmeans contrast 'A - B', the reported OR is odds(A) / odds(B).
+split_contrast <- function(x) {
+  pieces <- stringr::str_split_fixed(as.character(x), " - ", 2)
+  tibble(first_level = pieces[, 1], second_level = pieces[, 2])
+}
+
+sex_split <- split_contrast(table_or_sex_within_season$contrast)
+season_split <- split_contrast(table_or_season_within_sex$contrast)
+
+# Orient each comparison to match the screenshot axes. Rows are references and
+# columns are comparisons, so each displayed value is odds(comparison)/odds(reference).
+figure_4a_data <- bind_cols(table_or_sex_within_season, sex_split) %>%
+  rowwise() %>%
+  mutate(
+    first_rank = match(first_level, sex_order),
+    second_rank = match(second_level, sex_order),
+    reference = if_else(first_rank < second_rank, first_level, second_level),
+    comparison = if_else(first_rank < second_rank, second_level, first_level),
+    invert = first_level == reference,
+    plotted_OR = if_else(invert, 1 / OR, OR),
+    plotted_CI_low = if_else(invert, 1 / CI_high, CI_low),
+    plotted_CI_high = if_else(invert, 1 / CI_low, CI_high)
+  ) %>%
+  ungroup() %>%
+  transmute(
+    Season,
+    reference = factor(reference, levels = sex_order[1:3]),
+    comparison = factor(comparison, levels = rev(sex_order[2:4])),
+    OR = plotted_OR,
+    CI_low = plotted_CI_low,
+    CI_high = plotted_CI_high
+  ) %>%
+  mutate(
+    Season = factor(Season, levels = c("Spring", "Summer", "Fall", "Winter")),
+    fill_value = log(OR),
+    cell_label = sprintf("%.2f\n(%.2f-%.2f)", OR, CI_low, CI_high)
+  )
+
+figure_4b_data <- bind_cols(table_or_season_within_sex, season_split) %>%
+  rowwise() %>%
+  mutate(
+    first_rank = match(first_level, season_order),
+    second_rank = match(second_level, season_order),
+    # The screenshot defines rows as reference seasons and columns as comparison
+    # seasons. Reorient every emmeans contrast to comparison/reference.
+    reference = if_else(first_rank < second_rank, first_level, second_level),
+    comparison = if_else(first_rank < second_rank, second_level, first_level),
+    invert = first_level == reference,
+    plotted_OR = if_else(invert, 1 / OR, OR),
+    plotted_CI_low = if_else(invert, 1 / CI_high, CI_low),
+    plotted_CI_high = if_else(invert, 1 / CI_low, CI_high)
+  ) %>%
+  ungroup() %>%
+  transmute(
+    Sex,
+    reference = factor(reference, levels = c("Winter", "Summer", "Spring")),
+    comparison = factor(comparison, levels = c("Spring", "Summer", "Fall")),
+    OR = plotted_OR,
+    CI_low = plotted_CI_low,
+    CI_high = plotted_CI_high
+  ) %>%
+  mutate(
+    # This factor order forces four separate triangular plots in the same 2 x 2
+    # arrangement as the manuscript screenshot.
+    Sex = factor(
+      Sex,
+      levels = c("Castrate", "Female", "Male", "Spayed")
+    ),
+    fill_value = OR,
+    cell_label = sprintf("%.2f\n(%.2f-%.2f)", OR, CI_low, CI_high)
+  )
+
+# Confirm that every sex/gonadectomy category contributes all six unique
+# pairwise season comparisons required for a complete triangular matrix.
+figure_4b_check <- figure_4b_data %>%
+  count(Sex, name = "season_comparisons")
+if (any(figure_4b_check$season_comparisons != 6)) {
+  stop(
+    "Figure 4B requires six pairwise season comparisons within each sex. Counts: ",
+    paste(
+      paste0(figure_4b_check$Sex, "=", figure_4b_check$season_comparisons),
+      collapse = ", "
+    )
+  )
+}
+
+# Separate symmetric scales reproduce the two original legends while centering
+# neutral color at OR = 1.
+limit_4a <- max(abs(figure_4a_data$fill_value), na.rm = TRUE)
+```
+
+```{r figure-4a, fig.height=6}
+figure_4a <- ggplot(
+  figure_4a_data,
+  aes(x = comparison, y = reference, fill = fill_value)
+) +
+  geom_tile(color = "white", linewidth = 1.1) +
+  geom_text(aes(label = cell_label), size = 2.75, lineheight = 0.9) +
+  facet_wrap(~Season, ncol = 2) +
+  scale_fill_gradient2(
+    low = "#D8E5F2",
+    mid = "white",
+    high = "#D7191C",
+    midpoint = 0,
+    limits = c(-limit_4a, limit_4a),
+    oob = scales::squish,
+    breaks = log(c(1, 1.5, 2, 2.5, 3)),
+    labels = c("1.0", "1.5", "2.0", "2.5", "3.0"),
+    name = "Odds Ratio"
+  ) +
+  scale_x_discrete(drop = FALSE) +
+  scale_y_discrete(drop = FALSE) +
+  coord_equal() +
+  labs(
+    x = "Comparison sex",
+    y = "Reference sex",
+    tag = "A"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(size = 10),
+    axis.text.x = element_text(size = 8, lineheight = 0.85),
+    axis.text.y = element_text(size = 8),
+    axis.title = element_text(size = 10),
+    legend.position = "right",
+    plot.tag = element_text(face = "bold", size = 12),
+    plot.tag.position = c(0.01, 0.99),
+    plot.margin = margin(8, 8, 8, 14)
+  )
+```
+
+```{r figure-4b, fig.height=6}
+figure_4b <- ggplot(
+  figure_4b_data,
+  aes(x = comparison, y = reference, fill = fill_value)
+) +
+  geom_tile(color = "white", linewidth = 1.1, width = 0.98, height = 0.98) +
+  geom_text(aes(label = cell_label), size = 2.65, lineheight = 0.88) +
+  facet_wrap(
+    ~Sex,
+    ncol = 2,
+    drop = FALSE
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#D7191C",
+    midpoint = 0.9,
+    limits = c(0.3, 1.5),
+    oob = scales::squish,
+    name = "Odds Ratio",
+    breaks = c(0.3, 0.6, 0.9, 1.2, 1.5),
+    labels = c("0.3", "0.6", "0.9", "1.2", "1.5")
+  ) +
+  scale_x_discrete(
+    limits = c("Spring", "Summer", "Fall"),
+    drop = FALSE
+  ) +
+  scale_y_discrete(
+    limits = c("Spring", "Summer", "Winter"),
+    labels = c("SPRING", "SUMMER", "WINTER"),
+    drop = FALSE
+  ) +
+  coord_equal() +
+  labs(
+    x = "Comparison season",
+    y = "Reference season",
+    tag = "B"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(size = 10),
+    axis.text.x = element_text(size = 8),
+    axis.text.y = element_text(size = 8),
+    axis.title = element_text(size = 10),
+    legend.position = "right",
+    plot.tag = element_text(face = "bold", size = 12),
+    plot.tag.position = c(0.01, 0.99),
+    plot.margin = margin(8, 8, 8, 14)
+  )
+```
+
+```{r figure-4, fig.height=12}
+figure_4 <- figure_4a / figure_4b +
+  plot_layout(heights = c(1, 1))
+
+figure_4
+
+ggsave(
+  file.path(params$output_dir, "Figure_4_interaction_OR_heatmaps.png"),
+  figure_4,
+  width = 9,
+  height = 12,
+  dpi = 600
+)
+```
+
+# Continuous-model diagnostics
+
+```{r diagnostic-continuous, fig.height=8}
+continuous_diagnostics <- bind_rows(
+  tibble(
+    model = "Season-only model",
+    fitted = fitted(fit_continuous_season),
+    pearson_residual = residuals(fit_continuous_season, type = "pearson")
+  ),
+  tibble(
+    model = "Season × Sex model",
+    fitted = fitted(fit_continuous_interaction),
+    pearson_residual = residuals(fit_continuous_interaction, type = "pearson")
+  )
+)
+
+p_residual <- ggplot(continuous_diagnostics, aes(x = fitted, y = pearson_residual)) +
+  geom_point(alpha = 0.08, size = 0.5) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_smooth(method = "loess", se = FALSE, color = "black") +
+  facet_wrap(~model, scales = "free_x") +
+  labs(
+    x = "Fitted mean log insulin",
+    y = "Pearson residual",
+    title = "Residuals versus fitted values"
+  ) +
+  theme_bw()
+
+p_qq <- ggplot(continuous_diagnostics, aes(sample = pearson_residual)) +
+  stat_qq(alpha = 0.10, size = 0.5) +
+  stat_qq_line() +
+  facet_wrap(~model) +
+  labs(
+    x = "Theoretical quantile",
+    y = "Pearson residual quantile",
+    title = "Pearson-residual Q-Q displays"
+  ) +
+  theme_bw()
+
+continuous_diagnostic_figure <- p_residual / p_qq
+continuous_diagnostic_figure
+
+ggsave(
+  file.path(params$output_dir, "diagnostic_continuous_GEE.png"),
+  continuous_diagnostic_figure,
+  width = 11, height = 8, dpi = 400
+)
+```

@@ -236,3 +236,8 @@ zzOLD/
 .RData
 .Rhistory
 *.Rproj
+.Rproj.user/
+
+# Analysis output
+analysis_outputs/*
+!analysis_outputs/.gitkeep
