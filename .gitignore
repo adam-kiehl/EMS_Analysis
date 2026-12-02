@@ -241,3 +241,6 @@ zzOLD/
 # Analysis output
 analysis_outputs/*
 !analysis_outputs/.gitkeep
+
+# Mac
+.DS_Store
