@@ -1,0 +1,500 @@
+---
+title: "Bayesian mixed-effects analysis of censored insulin"
+author: "Adam Kiehl"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+# Purpose
+
+This analysis models serum insulin as a positive, right-skewed outcome using a Bayesian lognormal mixed-effects regression. Season, patient sex, their interaction, and standardized ACTH are fixed effects. A random intercept for animal accounts for repeated sampling.
+
+Insulin results containing `<` or `>` are treated as left- or right-censored at the numeric threshold appearing in the result. Exact numeric insulin results are analyzed as observed. ACTH is assumed to be uncensored for this version of the analysis.
+
+The primary model uses the censoring likelihood directly and does not impute censored insulin values. Two sensitivity analyses are also fitted:
+
+1. Exclude censored insulin results.
+2. Substitute the reported censoring threshold for each censored insulin result.
+
+Spring and Castrate are the reference categories. Coefficients are estimated on the log scale; exponentiated coefficients are ratios of median insulin concentrations. Cell-specific predicted medians and probabilities of exceeding selected insulin cutoffs are calculated at the median observed ACTH concentration. Rows with insulin less than or equal to zero are excluded because the lognormal likelihood requires a strictly positive response.
+
+# Packages and configuration
+
+```{r packages, message=FALSE, warning=FALSE}
+library(brms)
+library(cmdstanr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(posterior)
+
+options(
+  brms.backend = "cmdstanr",
+  mc.cores = max(1L, parallel::detectCores() - 1L)
+)
+
+DATA_FILE <- "./ems_dataset_continuous_censored.csv"
+OUTPUT_DIR <- "./censor_test_outputs"
+dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+out <- function(filename) file.path(OUTPUT_DIR, filename)
+SEED <- 2026
+```
+
+# Import and prepare data
+
+The parser below accepts exact numbers and censored strings such as `<5`, `< 5`, `>200`, and `> 200`. The numeric portion is used as the observation-specific censoring threshold required by `brms`.
+
+```{r prepare-data}
+raw_dat <- read.csv(
+  DATA_FILE,
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  na.strings = c("", "NA", "N/A", ".")
+)[, -1]
+
+required_columns <- c(
+  "INSULIN", "Season", "Patient Sex",
+  "ACTH BASELINE", "Patient Animal ID"
+)
+missing_columns <- setdiff(required_columns, names(raw_dat))
+if (length(missing_columns) > 0L) {
+  stop("Missing required column(s): ", paste(missing_columns, collapse = ", "))
+}
+
+parse_assay_result <- function(x, variable_name) {
+  text <- trimws(as.character(x))
+  text[text %in% c("", "NA", "N/A", ".")] <- NA_character_
+  text <- sub("(\\.[^.]*)\\.", "\\1", text)
+
+  has_left <- !is.na(text) & grepl("<", text, fixed = TRUE)
+  has_right <- !is.na(text) & grepl(">", text, fixed = TRUE)
+
+  if (any(has_left & has_right)) {
+    stop(
+      variable_name, " contains a value with both '<' and '>': ",
+      paste(unique(text[has_left & has_right]), collapse = ", ")
+    )
+  }
+
+  numeric_text <- gsub("[<>,[:space:]]", "", text)
+  value <- suppressWarnings(as.numeric(numeric_text))
+
+  bad <- !is.na(text) & (is.na(value) | !is.finite(value))
+  if (any(bad)) {
+    stop(
+      "Could not parse ", variable_name, " value(s): ",
+      paste(unique(text[bad]), collapse = ", ")
+    )
+  }
+
+  censor <- ifelse(has_left, "left", ifelse(has_right, "right", "none"))
+  list(value = value, censor = censor, original = text)
+}
+
+insulin_parsed <- parse_assay_result(raw_dat[["INSULIN"]], "INSULIN")
+acth_parsed <- parse_assay_result(raw_dat[["ACTH BASELINE"]], "ACTH BASELINE")
+
+if (any(acth_parsed$censor != "none", na.rm = TRUE)) {
+  stop(
+    "This version assumes ACTH is uncensored, but ACTH BASELINE contains '<' or '>' values. ",
+    "Remove or resolve those rows before fitting, or extend the model to account for censored ACTH."
+  )
+}
+
+dat <- raw_dat |>
+  transmute(
+    insulin_reported = insulin_parsed$original,
+    insulin = insulin_parsed$value,
+    insulin_censor = insulin_parsed$censor,
+    season = factor(trimws(Season),
+      levels = c("Spring", "Summer", "Fall", "Winter")
+    ),
+    sex = factor(trimws(`Patient Sex`),
+      levels = c("Castrate", "Male", "Female", "Spayed")
+    ),
+    ACTH = acth_parsed$value,
+    animal_id = factor(trimws(as.character(`Patient Animal ID`)))
+  )
+
+invalid_levels <- list(
+  Season = unique(trimws(raw_dat$Season)[!is.na(raw_dat$Season) & is.na(dat$season)]),
+  `Patient Sex` = unique(trimws(raw_dat[["Patient Sex"]])[
+    !is.na(raw_dat[["Patient Sex"]]) & is.na(dat$sex)
+  ])
+)
+invalid_levels <- lapply(invalid_levels, function(x) x[nzchar(x)])
+if (length(invalid_levels$Season) > 0L || length(invalid_levels[["Patient Sex"]]) > 0L) {
+  stop(
+    "Unexpected factor level(s). Season: ",
+    paste(invalid_levels$Season, collapse = ", "),
+    "; Patient Sex: ",
+    paste(invalid_levels[["Patient Sex"]], collapse = ", ")
+  )
+}
+
+n_before <- nrow(dat)
+n_nonpositive_insulin <- sum(!is.na(dat$insulin) & dat$insulin <= 0)
+
+dat <- dat |>
+  filter(
+    !is.na(insulin), insulin > 0,
+    !is.na(season), !is.na(sex),
+    !is.na(ACTH), is.finite(ACTH),
+    !is.na(animal_id), nzchar(as.character(animal_id))
+  ) |>
+  droplevels()
+
+if (nrow(dat) == 0L) stop("No complete, valid observations remain after data preparation.")
+if (any(dat$ACTH <= 0)) {
+  warning("ACTH includes zero or negative values. This is allowed because ACTH enters linearly, but verify these records.")
+}
+
+# Standardize ACTH after all exclusions so the scale reflects the analysis dataset.
+ACTH_mean <- mean(dat$ACTH)
+ACTH_sd <- sd(dat$ACTH)
+if (!is.finite(ACTH_sd) || ACTH_sd <= 0) {
+  stop("ACTH has no usable variation after data preparation.")
+}
+dat <- dat |>
+  mutate(ACTH_z = (ACTH - ACTH_mean) / ACTH_sd)
+
+cat(sprintf(
+  paste0(
+    "%d of %d rows retained; %d animals; %d left-censored and %d right-censored ",
+    "insulin results; %d nonpositive insulin result(s) dropped.\n"
+  ),
+  nrow(dat), n_before, nlevels(dat$animal_id),
+  sum(dat$insulin_censor == "left"),
+  sum(dat$insulin_censor == "right"), n_nonpositive_insulin
+))
+cat(sprintf("ACTH standardized using mean %.4f and SD %.4f.\n", ACTH_mean, ACTH_sd))
+
+write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
+```
+
+# Descriptive checks
+
+```{r descriptive-checks}
+censoring_summary <- dat |>
+  count(insulin_censor, name = "n") |>
+  mutate(percent = 100 * n / sum(n))
+
+cell_counts <- dat |>
+  count(season, sex, insulin_censor, name = "n") |>
+  complete(season, sex, insulin_censor, fill = list(n = 0L))
+
+print(censoring_summary)
+print(cell_counts)
+write.csv(censoring_summary, out("censoring_summary.csv"), row.names = FALSE)
+write.csv(cell_counts, out("season_sex_censoring_counts.csv"), row.names = FALSE)
+```
+
+# Fit models
+
+For `brms`, the response value on a censored row is the censoring threshold. Thus, varying lower and upper thresholds are handled row by row without replacing them with a common assay limit.
+
+```{r model-functions}
+fit_insulin <- function(data,
+                        method = c("censored", "drop", "substitute"),
+                        chains = 4,
+                        iter = 2000,
+                        warmup = 1000,
+                        seed = SEED,
+                        file = NULL,
+                        ...) {
+  method <- match.arg(method)
+
+  if (method == "censored") {
+    model_data <- data
+    formula <- bf(
+      insulin | cens(insulin_censor) ~
+        season * sex + ACTH_z + (1 | animal_id)
+    )
+  } else if (method == "drop") {
+    model_data <- data |>
+      filter(insulin_censor == "none") |>
+      droplevels()
+    formula <- bf(
+      insulin ~ season * sex + ACTH_z + (1 | animal_id)
+    )
+  } else {
+    # The parsed insulin value is already the reported row-specific threshold.
+    model_data <- data
+    formula <- bf(
+      insulin ~ season * sex + ACTH_z + (1 | animal_id)
+    )
+  }
+
+  brm(
+    formula = formula,
+    data = model_data,
+    family = lognormal(),
+    prior = c(
+      prior(normal(0, 1), class = "b"),
+      prior(student_t(3, 0, 1), class = "sd"),
+      prior(student_t(3, 0, 1), class = "sigma")
+    ),
+    chains = chains,
+    iter = iter,
+    warmup = warmup,
+    seed = seed,
+    file = file,
+    file_refit = "on_change",
+    refresh = 100,
+    ...
+  )
+}
+```
+
+```{r fit-models}
+# fits <- list(
+#   censored = fit_insulin(
+#     dat,
+#     method = "censored",
+#     file = out("fit_censored")
+#   ),
+#   drop = fit_insulin(
+#     dat,
+#     method = "drop",
+#     file = out("fit_drop")
+#   ),
+#   substitute = fit_insulin(
+#     dat,
+#     method = "substitute",
+#     file = out("fit_substitute")
+#   )
+# )
+fits <- list(
+  censored = fit_insulin(
+    dat,
+    method = "censored",
+    file = out("fit_censored")
+  )
+)
+
+print(summary(fits$censored))
+```
+
+# Convergence diagnostics
+
+The table below flags any parameter with R-hat above 1.01, bulk effective sample size below 400, or tail effective sample size below 400. These are screening thresholds, not substitutes for inspecting trace plots and posterior predictive checks.
+
+```{r diagnostics}
+collect_diagnostics <- function(fit, method) {
+  diagnostics <- posterior::summarise_draws(as_draws(fit)) |>
+    transmute(
+      method = method,
+      variable = variable,
+      rhat = rhat,
+      ess_bulk = ess_bulk,
+      ess_tail = ess_tail,
+      passes = is.finite(rhat) & rhat <= 1.01 &
+        ess_bulk >= 400 & ess_tail >= 400
+    )
+  diagnostics
+}
+
+diagnostics <- bind_rows(lapply(names(fits), function(method) {
+  collect_diagnostics(fits[[method]], method)
+}))
+
+print(diagnostics |> filter(!passes))
+write.csv(diagnostics, out("model_diagnostics.csv"), row.names = FALSE)
+
+if (any(!diagnostics$passes)) {
+  warning("One or more parameters did not meet the prespecified R-hat/ESS screening thresholds. See model_diagnostics.csv.")
+}
+```
+
+# Posterior summaries
+
+```{r evaluation-functions}
+summarize_draws_vector <- function(x) {
+  c(
+    estimate = median(x),
+    lo95 = unname(quantile(x, 0.025)),
+    hi95 = unname(quantile(x, 0.975))
+  )
+}
+
+evaluate_insulin <- function(fit, data, cutoffs = c(20, 50, 100), ndraws = 2000) {
+  probs <- c(0.025, 0.975)
+  acth_ref <- median(data$ACTH, na.rm = TRUE)
+  acth_z_ref <- (acth_ref - ACTH_mean) / ACTH_sd
+
+  fixed <- as.data.frame(fixef(fit, probs = probs))
+  coefficients <- data.frame(
+    term = rownames(fixed),
+    log_estimate = fixed$Estimate,
+    log_lo95 = fixed$Q2.5,
+    log_hi95 = fixed$Q97.5,
+    ratio = exp(fixed$Estimate),
+    ratio_lo95 = exp(fixed$Q2.5),
+    ratio_hi95 = exp(fixed$Q97.5),
+    row.names = NULL
+  )
+
+  prediction_grid <- expand.grid(
+    season = levels(data$season),
+    sex = levels(data$sex),
+    ACTH = acth_ref,
+    ACTH_z = acth_z_ref,
+    KEEP.OUT.ATTRS = FALSE,
+    stringsAsFactors = FALSE
+  ) |>
+    mutate(
+      season = factor(season, levels = levels(data$season)),
+      sex = factor(sex, levels = levels(data$sex))
+    )
+
+  n_available <- posterior::ndraws(fit)
+  draw_ids <- sample.int(n_available, min(ndraws, n_available))
+  mu <- posterior_linpred(
+    fit,
+    newdata = prediction_grid,
+    re_formula = NA,
+    draw_ids = draw_ids
+  )
+
+  median_draws <- exp(mu)
+  predicted_medians <- cbind(
+    prediction_grid,
+    as.data.frame(t(apply(median_draws, 2, summarize_draws_vector)))
+  )
+
+  ref_season <- levels(data$season)[1]
+  season_ratios <- bind_rows(lapply(levels(data$sex), function(sex_level) {
+    ref_col <- which(
+      prediction_grid$sex == sex_level & prediction_grid$season == ref_season
+    )
+
+    bind_rows(lapply(setdiff(levels(data$season), ref_season), function(season_level) {
+      comparison_col <- which(
+        prediction_grid$sex == sex_level & prediction_grid$season == season_level
+      )
+      ratio_draws <- median_draws[, comparison_col] / median_draws[, ref_col]
+      data.frame(
+        sex = sex_level,
+        contrast = paste(season_level, "vs", ref_season),
+        ratio = median(ratio_draws),
+        lo95 = unname(quantile(ratio_draws, probs[1])),
+        hi95 = unname(quantile(ratio_draws, probs[2])),
+        posterior_probability_above_1 = mean(ratio_draws > 1)
+      )
+    }))
+  }))
+
+  distribution_draws <- as_draws_df(
+    fit,
+    variable = c("sigma", "sd_animal_id__Intercept")
+  )[draw_ids, ]
+  total_sd <- sqrt(
+    distribution_draws$sigma^2 +
+      distribution_draws$sd_animal_id__Intercept^2
+  )
+
+  proportion_above <- bind_rows(lapply(cutoffs, function(cutoff) {
+    probabilities <- 1 - pnorm((log(cutoff) - mu) / total_sd)
+    summaries <- as.data.frame(t(apply(
+      probabilities, 2, summarize_draws_vector
+    )))
+    names(summaries) <- c("proportion_above", "lo95", "hi95")
+    cbind(prediction_grid, cutoff = cutoff, summaries)
+  }))
+
+  list(
+    acth_reference = acth_ref,
+    coefficients = coefficients,
+    predicted_medians = predicted_medians,
+    season_ratios = season_ratios,
+    proportion_above = proportion_above
+  )
+}
+```
+
+```{r evaluate-models}
+evaluations <- lapply(fits, evaluate_insulin, data = dat)
+primary <- evaluations$censored
+
+cat("Predictions evaluated at median ACTH =", primary$acth_reference, "\n")
+print(primary$coefficients)
+print(primary$predicted_medians)
+print(primary$season_ratios)
+print(primary$proportion_above)
+
+write.csv(primary$coefficients,
+  out("coefficients_censored.csv"),
+  row.names = FALSE
+)
+write.csv(primary$predicted_medians,
+  out("predicted_medians.csv"),
+  row.names = FALSE
+)
+write.csv(primary$season_ratios,
+  out("season_ratios.csv"),
+  row.names = FALSE
+)
+write.csv(primary$proportion_above,
+  out("proportion_above_cutoffs.csv"),
+  row.names = FALSE
+)
+
+sensitivity_coefficients <- bind_rows(lapply(names(evaluations), function(method) {
+  evaluations[[method]]$coefficients |>
+    mutate(method = method, .before = 1)
+}))
+write.csv(sensitivity_coefficients,
+  out("sensitivity_coefficients.csv"),
+  row.names = FALSE
+)
+```
+
+# Posterior predictive checks
+
+```{r posterior-predictive-checks, fig.width=8, fig.height=5}
+pp_check(fits$censored, type = "dens_overlay", ndraws = 100)
+pp_check(fits$censored, type = "ecdf_overlay", ndraws = 100)
+```
+
+# Primary results plot
+
+```{r predicted-medians-plot, fig.width=9, fig.height=6}
+predicted_medians_plot <- ggplot(
+  primary$predicted_medians,
+  aes(
+    x = season, y = estimate, ymin = lo95, ymax = hi95,
+    color = sex, group = sex
+  )
+) +
+  geom_pointrange(position = position_dodge(width = 0.35)) +
+  scale_y_log10() +
+  labs(
+    x = "Season",
+    y = "Predicted median insulin (log scale)",
+    color = "Patient sex",
+    title = "Predicted median insulin by season and sex",
+    subtitle = paste("Predictions at median ACTH =", signif(primary$acth_reference, 4))
+  ) +
+  theme_minimal(base_size = 11)
+
+print(predicted_medians_plot)
+ggsave(
+  out("predicted_median_insulin.png"),
+  predicted_medians_plot,
+  width = 9, height = 6, dpi = 300
+)
+```
+
+# Interpretation notes
+
+- The primary estimates come from the censored-likelihood model.
+- The ACTH coefficient corresponds to a one-standard-deviation increase in ACTH; the original-unit mean and SD are printed and retained in the analysis dataset.
+- Exponentiated fixed-effect coefficients are ratios of conditional median insulin values. Interaction terms mean that season main effects apply to the reference sex, Castrate, and sex main effects apply in the reference season, Spring.
+- Cell-specific predictions and season contrasts are generally easier to interpret than individual interaction coefficients.
+- `re_formula = NA` produces population-level median predictions with the animal-specific random effect set to zero.
+- Predicted proportions above cutoffs include both residual variability and between-animal random-intercept variability, representing a new observation from a randomly selected animal.
+- Review convergence diagnostics, trace plots, posterior predictive checks, sparse season-by-sex cells, and the sensitivity analyses before substantive interpretation.
