@@ -6,7 +6,7 @@ output:
   pdf_document:
     toc: false
 params:
-  data_path: insulin_dataset_latlon_050125.csv
+  data_path: ems_dataset_continuous_censored.csv
   output_dir: analysis_outputs
   insulin_cutoff: 40
   biological_insulin_max: 100000
