@@ -301,27 +301,55 @@ standardized_cell_draws <- function(fit, data,
                                     acth_chunk_size = 1000L,
                                     cutoff = 40) {
   cell_grid <- make_cell_grid(data)
-  n_draws <- posterior::ndraws(fit)
+
+  # Extract only fixed effects. Unlike repeated posterior_linpred() calls, this
+  # never asks brms to rebuild prediction objects from the full fitted model.
+  fixed_draws <- fixef(fit, summary = FALSE)
+  n_draws <- nrow(fixed_draws)
   n_cells <- nrow(cell_grid)
 
-  # Only the final draw-by-cell results are retained. For example, 4,000 draws
-  # by 16 cells is small; large draw-by-observation matrices exist only briefly.
+  # Create one model-matrix row per sex-by-season cell at ACTH_z = 0. Its
+  # columns should match the fixed-effect draw names returned by brms.
+  design_data <- cell_grid |>
+    transmute(season = season, sex = sex, ACTH_z = 0)
+  cell_design <- model.matrix(~ season * sex + ACTH_z, data = design_data)
+  colnames(cell_design)[colnames(cell_design) == "(Intercept)"] <- "Intercept"
+
+  missing_terms <- setdiff(colnames(cell_design), colnames(fixed_draws))
+  if (length(missing_terms) > 0L) {
+    stop(
+      "Fixed-effect design terms not found in fit: ",
+      paste(missing_terms, collapse = ", ")
+    )
+  }
+  fixed_draws <- fixed_draws[, colnames(cell_design), drop = FALSE]
+
+  acth_term <- which(colnames(cell_design) == "ACTH_z")
+  if (length(acth_term) != 1L) stop("Could not uniquely identify ACTH_z coefficient.")
+
+  # Sex/season contribution excludes ACTH, which is standardized separately
+  # over the empirical ACTH_z distribution below.
+  beta_acth <- fixed_draws[, acth_term]
+  cell_design[, acth_term] <- 0
+  cell_eta <- fixed_draws %*% t(cell_design)
+
   median_draws <- matrix(NA_real_, nrow = n_draws, ncol = n_cells)
   hyper_draws <- matrix(NA_real_, nrow = n_draws, ncol = n_cells)
   colnames(median_draws) <- cell_grid$cell_id
   colnames(hyper_draws) <- cell_grid$cell_id
 
-  draw_variables <- posterior_variables(fit)
-  sd_name <- grep("^sd_animal_id__Intercept$", draw_variables, value = TRUE)
-  if (length(sd_name) != 1L || !"sigma" %in% draw_variables) {
-    stop("Could not uniquely locate sigma and sd_animal_id__Intercept in the fit.")
-  }
-
-  # Extract only sigma and the animal random-intercept SD for all draws. This
-  # object is tiny compared with prediction matrices and avoids repeated access.
+  # Extract only the two distribution parameters needed for the cutoff
+  # probability. The resulting object has two columns and n_draws rows.
   distribution_draws <- as.data.frame(
-    posterior::as_draws_df(fit, variable = c("sigma", sd_name))
-  )[, c("sigma", sd_name), drop = FALSE]
+    posterior::as_draws_df(
+      fit,
+      variable = c("sigma", "sd_animal_id__Intercept")
+    )
+  )[, c("sigma", "sd_animal_id__Intercept"), drop = FALSE]
+
+  if (nrow(distribution_draws) != n_draws) {
+    stop("Fixed-effect and distribution-parameter draw counts do not match.")
+  }
 
   acth_values <- data$ACTH_z
   draw_starts <- seq.int(1L, n_draws, by = draw_chunk_size)
@@ -340,12 +368,13 @@ standardized_cell_draws <- function(fit, data,
 
   for (draw_start in draw_starts) {
     draw_ids <- draw_start:min(draw_start + draw_chunk_size - 1L, n_draws)
-    median_sums <- matrix(0, nrow = length(draw_ids), ncol = n_cells)
-    hyper_sums <- matrix(0, nrow = length(draw_ids), ncol = n_cells)
+    n_chunk_draws <- length(draw_ids)
+    median_acth_sums <- numeric(n_chunk_draws)
+    hyper_sums <- matrix(0, nrow = n_chunk_draws, ncol = n_cells)
 
     total_sd <- sqrt(
-      distribution_draws[["sigma"]][draw_ids]^2 +
-        distribution_draws[[sd_name]][draw_ids]^2
+      distribution_draws$sigma[draw_ids]^2 +
+        distribution_draws$sd_animal_id__Intercept[draw_ids]^2
     )
 
     for (acth_start in acth_starts) {
@@ -355,39 +384,30 @@ standardized_cell_draws <- function(fit, data,
       )
       acth_chunk <- acth_values[idx]
 
+      # ACTH contribution: draws x ACTH observations. This is the largest
+      # temporary object and is bounded by the two chunk-size settings.
+      acth_eta <- outer(beta_acth[draw_ids], acth_chunk, `*`)
+      median_acth_sums <- median_acth_sums + rowSums(exp(acth_eta))
+
+      # Calculate each cell without constructing a draws x observations x
+      # cells array. At most one draws x ACTH matrix exists at a time.
       for (cell_index in seq_len(n_cells)) {
-        newdata <- data.frame(
-          season = factor(cell_grid$season[cell_index],
-            levels = levels(data$season)
-          ),
-          sex = factor(cell_grid$sex[cell_index],
-            levels = levels(data$sex)
-          ),
-          ACTH_z = acth_chunk
-        )
-
-        mu <- posterior_linpred(
-          fit,
-          newdata = newdata,
-          re_formula = NA,
-          draw_ids = draw_ids,
-          transform = FALSE
-        )
-
-        median_sums[, cell_index] <- median_sums[, cell_index] +
-          rowSums(exp(mu))
+        mu <- sweep(acth_eta, 1L, cell_eta[draw_ids, cell_index], `+`)
+        z <- sweep(log(cutoff) - mu, 1L, total_sd, `/`)
         hyper_sums[, cell_index] <- hyper_sums[, cell_index] +
-          rowSums(1 - pnorm((log(cutoff) - mu) / total_sd))
-
-        rm(newdata, mu)
+          rowSums(pnorm(z, lower.tail = FALSE))
+        rm(mu, z)
       }
 
+      rm(acth_eta)
       completed_steps <- completed_steps + 1L
       setTxtProgressBar(progress, completed_steps)
-      gc(FALSE)
     }
 
-    median_draws[draw_ids, ] <- median_sums / length(acth_values)
+    # exp(cell_eta + beta*ACTH) factorizes, so one ACTH average per draw can
+    # be multiplied by each cell's sex/season component exactly.
+    mean_exp_acth <- median_acth_sums / length(acth_values)
+    median_draws[draw_ids, ] <- exp(cell_eta[draw_ids, , drop = FALSE]) * mean_exp_acth
     hyper_draws[draw_ids, ] <- hyper_sums / length(acth_values)
 
     elapsed <- difftime(Sys.time(), analysis_start, units = "mins")
@@ -395,7 +415,7 @@ standardized_cell_draws <- function(fit, data,
       "\nCompleted posterior draws ", min(draw_ids), "-", max(draw_ids),
       " of ", n_draws, "; elapsed ", round(as.numeric(elapsed), 1), " min."
     )
-    rm(median_sums, hyper_sums, total_sd, draw_ids)
+    rm(draw_ids, median_acth_sums, hyper_sums, total_sd, mean_exp_acth)
     gc(FALSE)
   }
 
@@ -405,8 +425,8 @@ standardized_cell_draws <- function(fit, data,
     round(as.numeric(difftime(Sys.time(), analysis_start, units = "mins")), 1),
     " min."
   )
-  rm(distribution_draws)
 
+  rm(fixed_draws, distribution_draws, cell_eta, beta_acth, cell_design)
   list(
     cell_grid = cell_grid,
     median_draws = median_draws,
