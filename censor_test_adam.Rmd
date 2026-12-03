@@ -20,6 +20,7 @@ Post-fitting results are standardized over the empirical ACTH distribution. Sex-
 library(brms)
 library(cmdstanr)
 library(dplyr)
+library(ggplot2)
 library(knitr)
 library(posterior)
 library(tidyr)
@@ -37,6 +38,42 @@ if (!exists("SEED")) SEED <- 42L
 
 dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
 out <- function(filename) file.path(OUTPUT_DIR, filename)
+
+
+# Shared publication-style plotting theme and export helper.
+plot_colors <- c(
+  "Spring" = "#009E73", "Summer" = "#E69F00",
+  "Fall" = "#D55E00", "Winter" = "#0072B2",
+  "Castrate" = "#0072B2", "Male" = "#E69F00",
+  "Female" = "#009E73", "Spayed" = "#CC79A7"
+)
+
+publication_theme <- function(base_size = 12) {
+  theme_classic(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", size = rel(1.15), hjust = 0),
+      plot.subtitle = element_text(color = "grey30", margin = margin(b = 8)),
+      axis.title = element_text(face = "bold"),
+      axis.text = element_text(color = "black"),
+      legend.title = element_text(face = "bold"),
+      legend.position = "top",
+      strip.background = element_rect(fill = "grey92", color = NA),
+      strip.text = element_text(face = "bold", color = "black"),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.3),
+      panel.grid.minor = element_blank(),
+      plot.margin = margin(8, 12, 8, 8)
+    )
+}
+
+save_and_print_plot <- function(plot, filename, width = 8, height = 5.5) {
+  ggsave(
+    filename = out(filename), plot = plot,
+    width = width, height = height, units = "in",
+    dpi = 300, bg = "white"
+  )
+  print(plot)
+  invisible(plot)
+}
 
 # Post-fitting controls. All retained posterior draws are used. Chunking both
 # posterior draws and ACTH observations bounds peak memory use; smaller chunks
@@ -641,6 +678,21 @@ write.csv(predicted_medians_by_season,
   row.names = FALSE
 )
 invisible(gc())
+
+season_medians_plot <- ggplot(
+  predicted_medians_by_season,
+  aes(x = season, y = predicted_median, color = season)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.12, linewidth = 0.75) +
+  geom_point(size = 3) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  labs(
+    title = "Standardized predicted median insulin by season",
+    subtitle = "Points are posterior medians; intervals are 95% credible intervals",
+    x = NULL, y = "Predicted median insulin"
+  ) +
+  publication_theme()
+save_and_print_plot(season_medians_plot, "predicted_medians_by_season.png")
 ```
 
 ## Sex Predicted Medians
@@ -661,6 +713,21 @@ write.csv(predicted_medians_by_sex,
   row.names = FALSE
 )
 invisible(gc())
+
+sex_medians_plot <- ggplot(
+  predicted_medians_by_sex,
+  aes(x = sex, y = predicted_median, color = sex)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.12, linewidth = 0.75) +
+  geom_point(size = 3) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  labs(
+    title = "Standardized predicted median insulin by sex",
+    subtitle = "Points are posterior medians; intervals are 95% credible intervals",
+    x = NULL, y = "Predicted median insulin"
+  ) +
+  publication_theme()
+save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.png")
 ```
 
 ## Cell Predicted Medians
@@ -676,6 +743,24 @@ write.csv(predicted_medians_by_cell,
   row.names = FALSE
 )
 invisible(gc())
+
+cell_medians_plot <- ggplot(
+  predicted_medians_by_cell,
+  aes(x = season, y = predicted_median, color = sex, group = sex)
+) +
+  geom_errorbar(
+    aes(ymin = lo95, ymax = hi95),
+    position = position_dodge(width = 0.55), width = 0.12, linewidth = 0.65
+  ) +
+  geom_point(position = position_dodge(width = 0.55), size = 2.8) +
+  scale_color_manual(values = plot_colors) +
+  labs(
+    title = "Standardized predicted median insulin by season and sex",
+    subtitle = "Points are posterior medians; intervals are 95% credible intervals",
+    x = NULL, y = "Predicted median insulin", color = "Sex"
+  ) +
+  publication_theme()
+save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.png", width = 8.5)
 ```
 
 # Pairwise Ratios of Standardized Predicted Medians
@@ -693,6 +778,23 @@ season_ratios <- all_pairwise_ratios(
 print(season_ratios |> kable())
 write.csv(season_ratios, out("pairwise_season_ratios.csv"), row.names = FALSE)
 invisible(gc())
+
+season_ratios_plot <- ggplot(
+  season_ratios,
+  aes(x = reorder(contrast, ratio), y = ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
+  geom_point(size = 2.8, color = "#0072B2") +
+  coord_flip() +
+  scale_y_log10() +
+  labs(
+    title = "Pairwise ratios of predicted median insulin by season",
+    subtitle = "Ratios above 1 favor the numerator; intervals are 95% credible intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme()
+save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.png", height = 5.8)
 ```
 
 ## Sex Pairwise Ratios
@@ -706,6 +808,23 @@ sex_ratios <- all_pairwise_ratios(
 print(sex_ratios |> kable())
 write.csv(sex_ratios, out("pairwise_sex_ratios.csv"), row.names = FALSE)
 invisible(gc())
+
+sex_ratios_plot <- ggplot(
+  sex_ratios,
+  aes(x = reorder(contrast, ratio), y = ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
+  geom_point(size = 2.8, color = "#D55E00") +
+  coord_flip() +
+  scale_y_log10() +
+  labs(
+    title = "Pairwise ratios of predicted median insulin by sex",
+    subtitle = "Ratios above 1 favor the numerator; intervals are 95% credible intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme()
+save_and_print_plot(sex_ratios_plot, "pairwise_sex_ratios.png", height = 5.8)
 ```
 
 ## Season Within Sex Pairwise Ratios
@@ -728,6 +847,27 @@ write.csv(season_within_sex_ratios,
   row.names = FALSE
 )
 invisible(gc())
+
+season_within_sex_plot <- ggplot(
+  season_within_sex_ratios,
+  aes(x = reorder(contrast, ratio), y = ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
+  geom_point(size = 2.3, color = "#0072B2") +
+  coord_flip() +
+  scale_y_log10() +
+  facet_wrap(~sex, scales = "free_y") +
+  labs(
+    title = "Season ratios of predicted median insulin within sex",
+    subtitle = "Ratios above 1 favor the numerator; intervals are 95% credible intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme(base_size = 11)
+save_and_print_plot(
+  season_within_sex_plot, "pairwise_season_within_sex_ratios.png",
+  width = 10, height = 7
+)
 ```
 
 ## Sex Within Season Pairwise Ratios
@@ -750,6 +890,27 @@ write.csv(sex_within_season_ratios,
   row.names = FALSE
 )
 invisible(gc())
+
+sex_within_season_plot <- ggplot(
+  sex_within_season_ratios,
+  aes(x = reorder(contrast, ratio), y = ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
+  geom_point(size = 2.3, color = "#D55E00") +
+  coord_flip() +
+  scale_y_log10() +
+  facet_wrap(~season, scales = "free_y") +
+  labs(
+    title = "Sex ratios of predicted median insulin within season",
+    subtitle = "Ratios above 1 favor the numerator; intervals are 95% credible intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme(base_size = 11)
+save_and_print_plot(
+  sex_within_season_plot, "pairwise_sex_within_season_ratios.png",
+  width = 10, height = 7
+)
 ```
 
 # Hyperinsulinemia Analysis
@@ -772,6 +933,31 @@ write.csv(hyperinsulinemia_by_cell,
   row.names = FALSE
 )
 invisible(gc())
+
+hyperinsulinemia_plot <- ggplot(
+  hyperinsulinemia_by_cell,
+  aes(x = season, y = predicted_proportion, color = sex, group = sex)
+) +
+  geom_errorbar(
+    aes(ymin = lo95, ymax = hi95),
+    position = position_dodge(width = 0.55), width = 0.12, linewidth = 0.65
+  ) +
+  geom_point(position = position_dodge(width = 0.55), size = 2.8) +
+  scale_color_manual(values = plot_colors) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(100 * x), "%"),
+    limits = c(0, NA), expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    title = "Predicted probability of hyperinsulinemia",
+    subtitle = paste0(
+      "Insulin > ", HYPERINSULINEMIA_CUTOFF,
+      "; points are posterior medians with 95% credible intervals"
+    ),
+    x = NULL, y = "Predicted probability", color = "Sex"
+  ) +
+  publication_theme()
+save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.png", width = 8.5)
 ```
 
 # Coefficient Sensitivity Table
@@ -811,7 +997,15 @@ rm(
   cell_grid,
   standardization_start,
   season_weights,
-  sex_weights
+  sex_weights,
+  season_medians_plot,
+  sex_medians_plot,
+  cell_medians_plot,
+  season_ratios_plot,
+  sex_ratios_plot,
+  season_within_sex_plot,
+  sex_within_season_plot,
+  hyperinsulinemia_plot
 )
 invisible(gc())
 
