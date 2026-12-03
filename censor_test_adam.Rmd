@@ -14,7 +14,7 @@ This analysis fits a Bayesian lognormal mixed-effects model for censored insulin
 
 Post-fitting results are standardized over the empirical ACTH distribution. Sex-specific predictions use the observed overall season distribution, and season-specific predictions use the observed overall sex distribution. Hyperinsulinemia is defined as insulin greater than 40.
 
-# Packages and configuration
+# Packages and Configuration
 
 ```{r packages, message=FALSE, warning=FALSE}
 library(brms)
@@ -48,9 +48,9 @@ HYPERINSULINEMIA_CUTOFF <- 40
 set.seed(SEED)
 ```
 
-# Import and prepare data
+# Import and Prepare Data
 
-```{r prepare-data}
+```{r parse-assay-result}
 parse_assay_result <- function(x, variable_name) {
   text <- trimws(as.character(x))
   text[text %in% c("", "NA", "N/A", ".")] <- NA_character_
@@ -76,7 +76,9 @@ parse_assay_result <- function(x, variable_name) {
   censor <- ifelse(has_left, "left", ifelse(has_right, "right", "none"))
   list(value = value, censor = censor, original = text)
 }
+```
 
+```{r import-data}
 raw_dat <- read.csv(
   DATA_FILE,
   stringsAsFactors = FALSE,
@@ -92,7 +94,9 @@ missing_columns <- setdiff(required_columns, names(raw_dat))
 if (length(missing_columns) > 0L) {
   stop("Missing required column(s): ", paste(missing_columns, collapse = ", "))
 }
+```
 
+```{r prepare-data}
 insulin_parsed <- parse_assay_result(raw_dat[["INSULIN"]], "INSULIN")
 acth_parsed <- parse_assay_result(raw_dat[["ACTH BASELINE"]], "ACTH BASELINE")
 
@@ -143,7 +147,7 @@ stopifnot(
 gc(FALSE)
 ```
 
-# Descriptive tables
+# Censoring Summary
 
 ```{r descriptive-tables}
 censoring_summary <- dat |>
@@ -163,9 +167,9 @@ rm(cell_counts)
 gc(FALSE)
 ```
 
-# Model fitting
+# Model Fitting
 
-```{r model-fitting}
+```{r fit-insulin}
 fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
                         seed = SEED, file = NULL, ...) {
   brm(
@@ -190,7 +194,9 @@ fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
     ...
   )
 }
+```
 
+```{r model-fitting}
 if (!exists("fits") || is.null(fits$censored)) {
   fits <- list(
     censored = fit_insulin(
@@ -206,7 +212,7 @@ print(summary(fits$censored))
 gc(FALSE)
 ```
 
-# Sampling diagnostics
+# Sampling Diagnostics
 
 ```{r diagnostics}
 number_of_chains <- nchains(fits$censored)
@@ -258,11 +264,11 @@ rm(diagnostics)
 gc(FALSE)
 ```
 
-# Memory-conscious posterior standardization functions
+# Helper Functions
 
 For each posterior draw, the functions below average conditional predicted medians over every observed ACTH value. Computation occurs in ACTH chunks so no full draws-by-observations-by-cells array is retained.
 
-```{r standardization-functions}
+```{r summarize-draw-vector}
 summarize_draw_vector <- function(x, estimate_name = "estimate") {
   out <- c(
     median(x),
@@ -272,7 +278,9 @@ summarize_draw_vector <- function(x, estimate_name = "estimate") {
   names(out) <- c(estimate_name, "lo95", "hi95")
   out
 }
+```
 
+```{r summarize-columns}
 summarize_columns <- function(draw_matrix, estimate_name = "estimate") {
   ans <- as.data.frame(t(apply(
     draw_matrix, 2L, summarize_draw_vector,
@@ -281,7 +289,9 @@ summarize_columns <- function(draw_matrix, estimate_name = "estimate") {
   rownames(ans) <- NULL
   ans
 }
+```
 
+```{r make-cell-grid}
 make_cell_grid <- function(data) {
   expand.grid(
     season = levels(data$season),
@@ -295,7 +305,9 @@ make_cell_grid <- function(data) {
       cell_id = paste(season, sex, sep = "__")
     )
 }
+```
 
+```{r standardized-cell-draws}
 # Compute a standardized prediction for every season-by-sex cell. For the
 # hyperinsulinemia calculation, total_sd integrates over both residual error
 # and the animal random-intercept distribution, representing a new observation
@@ -432,7 +444,9 @@ standardized_cell_draws <- function(fit, data,
     hyper_draws = hyper_draws
   )
 }
+```
 
+```{r weighted-group-draws}
 weighted_group_draws <- function(cell_draws, cell_grid, group,
                                  averaging_weights) {
   group_levels <- levels(cell_grid[[group]])
@@ -449,7 +463,9 @@ weighted_group_draws <- function(cell_draws, cell_grid, group,
   }
   result
 }
+```
 
+```{r all-pairwise-ratios}
 all_pairwise_ratios <- function(
   draw_matrix,
   strata = NULL,
@@ -491,7 +507,7 @@ all_pairwise_ratios <- function(
 }
 ```
 
-# Standardized predicted medians
+# Standardized Predicted Medians
 
 The first table contains every season-by-sex cell. The next two marginalize over season or sex using their observed overall proportions. All three are standardized over the empirical ACTH distribution.
 
@@ -515,7 +531,11 @@ gc(FALSE)
 # comparison groups so standardized contrasts are composition-adjusted.
 season_weights <- prop.table(table(dat$season))
 sex_weights <- prop.table(table(dat$sex))
+```
 
+## Season Predicted Medians
+
+```{r season-medians}
 season_median_draws <- weighted_group_draws(
   cell_median_draws, cell_grid,
   group = "season",
@@ -531,7 +551,11 @@ write.csv(predicted_medians_by_season,
   row.names = FALSE
 )
 gc(FALSE)
+```
 
+## Sex Predicted Medians
+
+```{r sex-medians}
 sex_median_draws <- weighted_group_draws(
   cell_median_draws, cell_grid,
   group = "sex",
@@ -547,7 +571,11 @@ write.csv(predicted_medians_by_sex,
   row.names = FALSE
 )
 gc(FALSE)
+```
 
+## Cell Predicted Medians
+
+```{r cell-medians}
 predicted_medians_by_cell <- bind_cols(
   cell_grid |> select(season, sex),
   summarize_columns(cell_median_draws, "predicted_median")
@@ -560,20 +588,13 @@ write.csv(predicted_medians_by_cell,
 gc(FALSE)
 ```
 
-# Pairwise ratios of standardized predicted medians
+# Pairwise Ratios of Standardized Predicted Medians
 
 All ratios are calculated draw by draw before posterior summarization. The posterior probability above 1 is retained for every comparison.
 
-```{r pairwise-ratio-tables}
-sex_ratios <- all_pairwise_ratios(
-  sex_median_draws,
-  numerator_label = "numerator_sex",
-  denominator_label = "denominator_sex"
-)
-print(sex_ratios |> kable())
-write.csv(sex_ratios, out("pairwise_sex_ratios.csv"), row.names = FALSE)
-gc(FALSE)
+## Season Pairwise Ratios
 
+```{r season-ratios}
 season_ratios <- all_pairwise_ratios(
   season_median_draws,
   numerator_label = "numerator_season",
@@ -582,7 +603,24 @@ season_ratios <- all_pairwise_ratios(
 print(season_ratios |> kable())
 write.csv(season_ratios, out("pairwise_season_ratios.csv"), row.names = FALSE)
 gc(FALSE)
+```
 
+## Sex Pairwise Ratios
+
+```{r sex-ratios}
+sex_ratios <- all_pairwise_ratios(
+  sex_median_draws,
+  numerator_label = "numerator_sex",
+  denominator_label = "denominator_sex"
+)
+print(sex_ratios |> kable())
+write.csv(sex_ratios, out("pairwise_sex_ratios.csv"), row.names = FALSE)
+gc(FALSE)
+```
+
+## Season Within Sex Pairwise Ratios
+
+```{r season-within-sex-ratios}
 season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level) {
   columns <- which(cell_grid$sex == sex_level)
   draws <- cell_median_draws[, columns, drop = FALSE]
@@ -600,7 +638,11 @@ write.csv(season_within_sex_ratios,
   row.names = FALSE
 )
 gc(FALSE)
+```
 
+## Sex Within Season Pairwise Ratios
+
+```{r sex-within-season-ratios}
 sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season_level) {
   columns <- which(cell_grid$season == season_level)
   draws <- cell_median_draws[, columns, drop = FALSE]
@@ -620,7 +662,7 @@ write.csv(sex_within_season_ratios,
 gc(FALSE)
 ```
 
-# Hyperinsulinemia probability
+# Hyperinsulinemia Analysis
 
 This table estimates the probability of insulin greater than 40 for a new observation from a randomly selected animal, standardized over the observed ACTH distribution.
 
@@ -642,7 +684,7 @@ write.csv(hyperinsulinemia_by_cell,
 gc(FALSE)
 ```
 
-# Optional sensitivity coefficient table
+# Coefficient Sensitivity Table
 
 The code is retained for future use but intentionally commented out while only the censored model is being fitted.
 
@@ -667,7 +709,7 @@ The code is retained for future use but intentionally commented out while only t
 # gc()
 ```
 
-# Final cleanup
+# Final Cleanup
 
 Only the fitted model, prepared analysis data, configuration values, and small reusable helper objects are retained. The posterior-derived matrices are deleted after all CSV outputs are complete.
 
@@ -687,7 +729,7 @@ message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
 message("All retained posterior draws were used.")
 ```
 
-# Interpretation notes
+# Interpretation Notes
 
 - Model parameters are reported by `summary(fits$censored)` and are not duplicated in a separate coefficient table.
 - Predicted medians are population-standardized averages of conditional medians over the empirical ACTH distribution.
