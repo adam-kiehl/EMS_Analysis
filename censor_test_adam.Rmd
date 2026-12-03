@@ -20,8 +20,9 @@ Post-fitting results are standardized over the empirical ACTH distribution. Sex-
 library(brms)
 library(cmdstanr)
 library(dplyr)
-library(tidyr)
+library(knitr)
 library(posterior)
+library(tidyr)
 
 options(
   brms.backend = "cmdstanr",
@@ -48,8 +49,6 @@ set.seed(SEED)
 ```
 
 # Import and prepare data
-
-This section is skipped when `dat`, `ACTH_mean`, and `ACTH_sd` already exist. That allows the current fitted model and prepared data to be reused without rereading or rebuilding them.
 
 ```{r prepare-data}
 parse_assay_result <- function(x, variable_name) {
@@ -78,78 +77,70 @@ parse_assay_result <- function(x, variable_name) {
   list(value = value, censor = censor, original = text)
 }
 
-if (!exists("dat") || !exists("ACTH_mean") || !exists("ACTH_sd")) {
-  raw_dat <- read.csv(
-    DATA_FILE,
-    stringsAsFactors = FALSE,
-    check.names = FALSE,
-    na.strings = c("", "NA", "N/A", ".")
-  )[, -1]
+raw_dat <- read.csv(
+  DATA_FILE,
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  na.strings = c("", "NA", "N/A", ".")
+)[, -1]
 
-  required_columns <- c(
-    "INSULIN", "Season", "Patient Sex",
-    "ACTH BASELINE", "Patient Animal ID"
-  )
-  missing_columns <- setdiff(required_columns, names(raw_dat))
-  if (length(missing_columns) > 0L) {
-    stop("Missing required column(s): ", paste(missing_columns, collapse = ", "))
-  }
-
-  insulin_parsed <- parse_assay_result(raw_dat[["INSULIN"]], "INSULIN")
-  acth_parsed <- parse_assay_result(raw_dat[["ACTH BASELINE"]], "ACTH BASELINE")
-
-  if (any(acth_parsed$censor != "none", na.rm = TRUE)) {
-    stop("This analysis assumes ACTH is uncensored.")
-  }
-
-  dat <- raw_dat |>
-    transmute(
-      insulin_reported = insulin_parsed$original,
-      insulin = insulin_parsed$value,
-      insulin_censor = insulin_parsed$censor,
-      season = factor(trimws(Season),
-        levels = c("Spring", "Summer", "Fall", "Winter")
-      ),
-      sex = factor(trimws(`Patient Sex`),
-        levels = c("Castrate", "Male", "Female", "Spayed")
-      ),
-      ACTH = acth_parsed$value,
-      animal_id = factor(trimws(as.character(`Patient Animal ID`)))
-    ) |>
-    filter(
-      !is.na(insulin), insulin > 0,
-      !is.na(season), !is.na(sex),
-      !is.na(ACTH), is.finite(ACTH),
-      !is.na(animal_id), nzchar(as.character(animal_id))
-    ) |>
-    droplevels()
-
-  if (nrow(dat) == 0L) stop("No valid observations remain after preparation.")
-
-  ACTH_mean <- mean(dat$ACTH)
-  ACTH_sd <- sd(dat$ACTH)
-  if (!is.finite(ACTH_sd) || ACTH_sd <= 0) stop("ACTH has no usable variation.")
-
-  dat <- dat |>
-    mutate(ACTH_z = (ACTH - ACTH_mean) / ACTH_sd)
-
-  write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
-  rm(raw_dat, insulin_parsed, acth_parsed)
-  gc()
-} else {
-  message("Using existing dat, ACTH_mean, and ACTH_sd objects.")
+required_columns <- c(
+  "INSULIN", "Season", "Patient Sex",
+  "ACTH BASELINE", "Patient Animal ID"
+)
+missing_columns <- setdiff(required_columns, names(raw_dat))
+if (length(missing_columns) > 0L) {
+  stop("Missing required column(s): ", paste(missing_columns, collapse = ", "))
 }
 
-# Guard against an old dat object that predates ACTH_z creation.
-if (!"ACTH_z" %in% names(dat)) {
-  dat$ACTH_z <- (dat$ACTH - ACTH_mean) / ACTH_sd
+insulin_parsed <- parse_assay_result(raw_dat[["INSULIN"]], "INSULIN")
+acth_parsed <- parse_assay_result(raw_dat[["ACTH BASELINE"]], "ACTH BASELINE")
+
+if (any(acth_parsed$censor != "none", na.rm = TRUE)) {
+  stop("This analysis assumes ACTH is uncensored.")
 }
+
+dat <- raw_dat |>
+  transmute(
+    insulin_reported = insulin_parsed$original,
+    insulin = insulin_parsed$value,
+    insulin_censor = insulin_parsed$censor,
+    season = factor(trimws(Season),
+      levels = c("Spring", "Summer", "Fall", "Winter")
+    ),
+    sex = factor(trimws(`Patient Sex`),
+      levels = c("Castrate", "Male", "Female", "Spayed")
+    ),
+    ACTH = acth_parsed$value,
+    animal_id = factor(trimws(as.character(`Patient Animal ID`)))
+  ) |>
+  filter(
+    !is.na(insulin), insulin > 0,
+    !is.na(season), !is.na(sex),
+    !is.na(ACTH), is.finite(ACTH),
+    !is.na(animal_id), nzchar(as.character(animal_id))
+  ) |>
+  droplevels()
+
+if (nrow(dat) == 0L) stop("No valid observations remain after preparation.")
+
+ACTH_mean <- mean(dat$ACTH)
+ACTH_sd <- sd(dat$ACTH)
+if (!is.finite(ACTH_sd) || ACTH_sd <= 0) stop("ACTH has no usable variation.")
+
+dat <- dat |>
+  mutate(ACTH_z = (ACTH - ACTH_mean) / ACTH_sd)
+
+write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
+rm(raw_dat, insulin_parsed, acth_parsed)
 
 stopifnot(
   all(c("insulin", "insulin_censor", "season", "sex", "ACTH_z", "animal_id") %in% names(dat)),
   is.factor(dat$season),
   is.factor(dat$sex)
 )
+
+gc(FALSE)
 ```
 
 # Descriptive tables
@@ -157,21 +148,22 @@ stopifnot(
 ```{r descriptive-tables}
 censoring_summary <- dat |>
   count(insulin_censor, name = "n") |>
-  mutate(percent = 100 * n / sum(n))
+  mutate(percent = round(100 * n / sum(n), 2))
 write.csv(censoring_summary, out("censoring_summary.csv"), row.names = FALSE)
-rm(censoring_summary)
+print(censoring_summary |> kable())
 
 cell_counts <- dat |>
   count(season, sex, insulin_censor, name = "n") |>
   complete(season, sex, insulin_censor, fill = list(n = 0L))
 write.csv(cell_counts, out("season_sex_censoring_counts.csv"), row.names = FALSE)
+print(cell_counts |> kable())
+
+rm(censoring_summary)
 rm(cell_counts)
-gc()
+gc(FALSE)
 ```
 
 # Model fitting
-
-The existing `fits$censored` object is reused. The model is fitted only if that object is absent, so running this replacement in the current R session will not repeat the hour-long model fit.
 
 ```{r model-fitting}
 fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
@@ -194,7 +186,7 @@ fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
     seed = seed,
     file = file,
     file_refit = "on_change",
-    refresh = 100,
+    refresh = 500,
     ...
   )
 }
@@ -211,11 +203,10 @@ if (!exists("fits") || is.null(fits$censored)) {
 }
 
 print(summary(fits$censored))
+gc(FALSE)
 ```
 
 # Sampling diagnostics
-
-The ESS threshold is set to approximately 100 effective draws per chain. With four chains, this equals 400. The parameter-level CSV is written and then removed from memory.
 
 ```{r diagnostics}
 number_of_chains <- nchains(fits$censored)
@@ -242,16 +233,29 @@ diagnostics <- posterior::summarise_draws(
 write.csv(diagnostics, out("model_diagnostics.csv"), row.names = FALSE)
 
 if (all(diagnostics$passes)) {
-  message("All parameters passed the prespecified R-hat and ESS thresholds.")
-} else {
-  warning(
-    sum(!diagnostics$passes),
-    " parameter(s) failed the R-hat/ESS screening thresholds; see model_diagnostics.csv."
+  message(
+    "All parameters passed the prespecified R-hat and ESS thresholds."
   )
+} else {
+  failed_diagnostics <- diagnostics |>
+    dplyr::filter(!passes)
+  warning(
+    nrow(failed_diagnostics),
+    " parameter(s) failed the R-hat/ESS screening thresholds:"
+  )
+
+  print(
+    failed_diagnostics |>
+      dplyr::select(variable, rhat, ess_bulk, ess_tail) |>
+      kable(),
+    row.names = FALSE
+  )
+
+  rm(failed_diagnostics)
 }
 
 rm(diagnostics)
-gc()
+gc(FALSE)
 ```
 
 # Memory-conscious posterior standardization functions
@@ -410,11 +414,6 @@ standardized_cell_draws <- function(fit, data,
     median_draws[draw_ids, ] <- exp(cell_eta[draw_ids, , drop = FALSE]) * mean_exp_acth
     hyper_draws[draw_ids, ] <- hyper_sums / length(acth_values)
 
-    elapsed <- difftime(Sys.time(), analysis_start, units = "mins")
-    message(
-      "\nCompleted posterior draws ", min(draw_ids), "-", max(draw_ids),
-      " of ", n_draws, "; elapsed ", round(as.numeric(elapsed), 1), " min."
-    )
     rm(draw_ids, median_acth_sums, hyper_sums, total_sd, mean_exp_acth)
     gc(FALSE)
   }
@@ -510,39 +509,12 @@ cell_grid <- standardized$cell_grid
 cell_median_draws <- standardized$median_draws
 hyper_draws <- standardized$hyper_draws
 rm(standardized)
-gc()
+gc(FALSE)
 
 # Observed overall composition weights, deliberately held constant across
 # comparison groups so standardized contrasts are composition-adjusted.
 season_weights <- prop.table(table(dat$season))
 sex_weights <- prop.table(table(dat$sex))
-
-predicted_medians_by_cell <- bind_cols(
-  cell_grid |> select(season, sex),
-  summarize_columns(cell_median_draws, "predicted_median")
-)
-write.csv(predicted_medians_by_cell,
-  out("predicted_medians_by_season_sex.csv"),
-  row.names = FALSE
-)
-rm(predicted_medians_by_cell)
-gc()
-
-sex_median_draws <- weighted_group_draws(
-  cell_median_draws, cell_grid,
-  group = "sex",
-  averaging_weights = season_weights
-)
-predicted_medians_by_sex <- bind_cols(
-  data.frame(sex = colnames(sex_median_draws)),
-  summarize_columns(sex_median_draws, "predicted_median")
-)
-write.csv(predicted_medians_by_sex,
-  out("predicted_medians_by_sex.csv"),
-  row.names = FALSE
-)
-rm(predicted_medians_by_sex)
-gc()
 
 season_median_draws <- weighted_group_draws(
   cell_median_draws, cell_grid,
@@ -553,12 +525,39 @@ predicted_medians_by_season <- bind_cols(
   data.frame(season = colnames(season_median_draws)),
   summarize_columns(season_median_draws, "predicted_median")
 )
+print(predicted_medians_by_season |> kable())
 write.csv(predicted_medians_by_season,
   out("predicted_medians_by_season.csv"),
   row.names = FALSE
 )
-rm(predicted_medians_by_season)
-gc()
+gc(FALSE)
+
+sex_median_draws <- weighted_group_draws(
+  cell_median_draws, cell_grid,
+  group = "sex",
+  averaging_weights = season_weights
+)
+predicted_medians_by_sex <- bind_cols(
+  data.frame(sex = colnames(sex_median_draws)),
+  summarize_columns(sex_median_draws, "predicted_median")
+)
+print(predicted_medians_by_sex |> kable())
+write.csv(predicted_medians_by_sex,
+  out("predicted_medians_by_sex.csv"),
+  row.names = FALSE
+)
+gc(FALSE)
+
+predicted_medians_by_cell <- bind_cols(
+  cell_grid |> select(season, sex),
+  summarize_columns(cell_median_draws, "predicted_median")
+)
+print(predicted_medians_by_cell |> kable())
+write.csv(predicted_medians_by_cell,
+  out("predicted_medians_by_season_sex.csv"),
+  row.names = FALSE
+)
+gc(FALSE)
 ```
 
 # Pairwise ratios of standardized predicted medians
@@ -571,18 +570,18 @@ sex_ratios <- all_pairwise_ratios(
   numerator_label = "numerator_sex",
   denominator_label = "denominator_sex"
 )
+print(sex_ratios |> kable())
 write.csv(sex_ratios, out("pairwise_sex_ratios.csv"), row.names = FALSE)
-rm(sex_ratios)
-gc()
+gc(FALSE)
 
 season_ratios <- all_pairwise_ratios(
   season_median_draws,
   numerator_label = "numerator_season",
   denominator_label = "denominator_season"
 )
+print(season_ratios |> kable())
 write.csv(season_ratios, out("pairwise_season_ratios.csv"), row.names = FALSE)
-rm(season_ratios)
-gc()
+gc(FALSE)
 
 season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level) {
   columns <- which(cell_grid$sex == sex_level)
@@ -595,12 +594,12 @@ season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level
     denominator_label = "denominator_season"
   )
 }))
+print(season_within_sex_ratios |> kable())
 write.csv(season_within_sex_ratios,
   out("pairwise_season_within_sex_ratios.csv"),
   row.names = FALSE
 )
-rm(season_within_sex_ratios)
-gc()
+gc(FALSE)
 
 sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season_level) {
   columns <- which(cell_grid$season == season_level)
@@ -613,12 +612,12 @@ sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season
     denominator_label = "denominator_sex"
   )
 }))
+print(sex_within_season_ratios |> kable())
 write.csv(sex_within_season_ratios,
   out("pairwise_sex_within_season_ratios.csv"),
   row.names = FALSE
 )
-rm(sex_within_season_ratios)
-gc()
+gc(FALSE)
 ```
 
 # Hyperinsulinemia probability
@@ -635,12 +634,12 @@ hyperinsulinemia_by_cell <- bind_cols(
   ),
   summarize_columns(hyper_draws, "predicted_proportion")
 )
+print(hyperinsulinemia_by_cell |> kable())
 write.csv(hyperinsulinemia_by_cell,
   out("hyperinsulinemia_by_season_sex.csv"),
   row.names = FALSE
 )
-rm(hyperinsulinemia_by_cell, hyper_draws)
-gc()
+gc(FALSE)
 ```
 
 # Optional sensitivity coefficient table
@@ -682,7 +681,7 @@ rm(
   season_weights,
   sex_weights
 )
-gc()
+gc(FALSE)
 
 message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
 message("All retained posterior draws were used.")
