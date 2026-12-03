@@ -237,6 +237,7 @@ zzOLD/
 .Rhistory
 *.Rproj
 .Rproj.user/
+*.rds
 
 # Analysis output
 analysis_outputs/*
