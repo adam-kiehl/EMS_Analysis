@@ -32,7 +32,7 @@ options(
 # These assignments preserve existing values when this file is run in the
 # current session, while still allowing a clean session to use defaults.
 if (!exists("DATA_FILE")) DATA_FILE <- "./ems_dataset_continuous_censored.csv"
-if (!exists("OUTPUT_DIR")) OUTPUT_DIR <- "./censor_test_outputs"
+if (!exists("OUTPUT_DIR")) OUTPUT_DIR <- "./analysis_outputs"
 if (!exists("SEED")) SEED <- 42L
 
 dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
