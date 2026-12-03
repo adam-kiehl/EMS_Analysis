@@ -149,21 +149,111 @@ invisible(gc())
 
 # Censoring Summary
 
-```{r descriptive-tables}
-censoring_summary <- dat |>
-  count(insulin_censor, name = "n") |>
-  mutate(percent = round(100 * n / sum(n), 2))
-write.csv(censoring_summary, out("censoring_summary.csv"), row.names = FALSE)
-print(censoring_summary |> kable())
+```{r}
+# Create a sex-by-season censoring table formatted as:
+# censored/total (percentage)
+censoring_data <- dat |>
+  filter(
+    !is.na(insulin_censor),
+    !is.na(sex),
+    !is.na(season)
+  ) |>
+  mutate(
+    sex = as.character(sex),
+    season = as.character(season),
+    censored = insulin_censor %in% c("left", "right")
+  )
 
-cell_counts <- dat |>
-  count(season, sex, insulin_censor, name = "n") |>
-  complete(season, sex, insulin_censor, fill = list(n = 0L))
-write.csv(cell_counts, out("season_sex_censoring_counts.csv"), row.names = FALSE)
-print(cell_counts |> kable())
+# Counts for each sex-season combination
+censoring_counts <- censoring_data |>
+  group_by(sex, season) |>
+  summarise(
+    censored_n = sum(censored),
+    total_n = n(),
+    .groups = "drop"
+  ) |>
+  complete(
+    sex,
+    season,
+    fill = list(
+      censored_n = 0L,
+      total_n = 0L
+    )
+  )
 
-rm(censoring_summary)
-rm(cell_counts)
+# Totals across seasons for each sex
+sex_totals <- censoring_data |>
+  group_by(sex) |>
+  summarise(
+    season = "All",
+    censored_n = sum(censored),
+    total_n = n(),
+    .groups = "drop"
+  )
+
+# Totals across sexes for each season
+season_totals <- censoring_data |>
+  group_by(season) |>
+  summarise(
+    sex = "All",
+    censored_n = sum(censored),
+    total_n = n(),
+    .groups = "drop"
+  )
+
+# Overall total
+overall_total <- censoring_data |>
+  summarise(
+    sex = "All",
+    season = "All",
+    censored_n = sum(censored),
+    total_n = n()
+  )
+
+# Combine and format
+censoring_table <- bind_rows(
+  censoring_counts,
+  sex_totals,
+  season_totals,
+  overall_total
+) |>
+  mutate(
+    formatted = if_else(
+      total_n > 0,
+      sprintf(
+        "%d/%d (%.1f%%)",
+        censored_n,
+        total_n,
+        100 * censored_n / total_n
+      ),
+      "0/0 (0.0%)"
+    )
+  ) |>
+  select(sex, season, formatted) |>
+  pivot_wider(
+    names_from = season,
+    values_from = formatted,
+    values_fill = "0/0 (0.0%)"
+  ) |>
+  arrange(sex == "All", sex) |>
+  rename(Sex = sex) |>
+  relocate(any_of("All"), .after = last_col())
+
+print(censoring_table |> kable())
+write.csv(
+  censoring_table,
+  out("censored_contingency_table.csv"),
+  row.names = FALSE
+)
+
+rm(
+  censoring_data,
+  censoring_counts,
+  sex_totals,
+  season_totals,
+  overall_total,
+  censoring_table
+)
 invisible(gc())
 ```
 
