@@ -201,7 +201,7 @@ raw_dat <- read.csv(
 
 required_columns <- c(
   "INSULIN", "Season", "Patient Sex",
-  "ACTH BASELINE", "Patient Animal ID"
+  "ACTH BASELINE", "AnimalID"
 )
 # Fail early before any transformations if the input schema is incompatible.
 missing_columns <- setdiff(required_columns, names(raw_dat))
@@ -231,7 +231,7 @@ dat <- raw_dat |>
       levels = c("Castrate", "Male", "Female", "Spayed")
     ),
     ACTH = acth_parsed$value,
-    animal_id = factor(trimws(as.character(`Patient Animal ID`)))
+    animal_id = factor(trimws(as.character(`AnimalID`)))
   ) |>
   filter(
     !is.na(insulin), insulin > 0,
