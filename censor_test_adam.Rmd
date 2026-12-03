@@ -451,15 +451,24 @@ weighted_group_draws <- function(cell_draws, cell_grid, group,
   result
 }
 
-all_pairwise_ratios <- function(draw_matrix, strata = NULL,
-                                numerator_label, denominator_label) {
+all_pairwise_ratios <- function(
+  draw_matrix,
+  strata = NULL,
+  numerator_label,
+  denominator_label
+) {
   pairs <- combn(colnames(draw_matrix), 2L, simplify = FALSE)
+
   bind_rows(lapply(pairs, function(pair) {
-    # The second displayed level is the numerator and the first is denominator.
+    # The second level is the numerator and the first is the denominator.
     ratio_draws <- draw_matrix[, pair[2L]] / draw_matrix[, pair[1L]]
-    summary <- summarize_draw_vector(ratio_draws, "ratio")
+
+    summary <- summarize_draw_vector(
+      ratio_draws,
+      estimate_name = "ratio"
+    )
+
     result <- data.frame(
-      strata,
       numerator = pair[2L],
       denominator = pair[1L],
       contrast = paste(pair[2L], "vs", pair[1L]),
@@ -469,8 +478,15 @@ all_pairwise_ratios <- function(draw_matrix, strata = NULL,
       posterior_probability_above_1 = mean(ratio_draws > 1),
       check.names = FALSE
     )
+
+    # Add a stratum only for within-sex or within-season analyses.
+    if (!is.null(strata)) {
+      result <- bind_cols(strata, result)
+    }
+
     names(result)[names(result) == "numerator"] <- numerator_label
     names(result)[names(result) == "denominator"] <- denominator_label
+
     result
   }))
 }
