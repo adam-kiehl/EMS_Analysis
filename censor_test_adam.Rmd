@@ -10,9 +10,52 @@ output:
 
 # Purpose
 
-This analysis fits a Bayesian lognormal mixed-effects model for censored insulin. Season, patient sex, their interaction, and standardized ACTH are fixed effects; animal is included as a random intercept. Left- and right-censored insulin values use their reported, observation-specific thresholds.
+This script estimates seasonal and patient-sex differences in insulin while
+correctly retaining assay results that are reported only as being below or
+above an observation-specific detection threshold. Treating these values as
+exact measurements, dropping them, or substituting a constant would distort
+the insulin distribution and potentially bias group comparisons.
 
-Post-fitting results are standardized over the empirical ACTH distribution. Sex-specific predictions use the observed overall season distribution, and season-specific predictions use the observed overall sex distribution. Hyperinsulinemia is defined as insulin greater than 40.
+The primary model is a Bayesian lognormal mixed-effects regression fitted
+with brms through CmdStan. The response is positive and right-skewed insulin.
+Season, patient sex, their interaction, and standardized baseline ACTH are
+fixed effects. A random intercept for animal accounts for repeated records
+from the same patient. ACTH is assumed to be uncensored in this analysis.
+Left- and right-censored insulin observations retain their reported numeric
+thresholds and censoring directions through brms::cens().
+
+The script produces eight principal result tables: three tables of
+standardized predicted median insulin, four tables of draw-wise pairwise
+ratios, and one season-by-sex hyperinsulinemia table. It also exports the
+prepared analysis data, a censoring contingency table, model diagnostics,
+and publication-style figures corresponding to the principal tables.
+
+All post-fitting estimands are standardized over the empirical ACTH
+distribution. Season-specific estimates average over the observed overall
+sex distribution, and sex-specific estimates average over the observed
+overall season distribution. Holding these composition weights constant
+makes marginal comparisons composition-adjusted rather than reflections of
+unequal sex or season frequencies. Cell-specific estimates require no such
+marginal weighting.
+
+Predicted median insulin is calculated on the response scale for every
+posterior draw before summarization. Pairwise ratios are likewise calculated
+draw by draw, so intervals and posterior probabilities preserve posterior
+dependence. Hyperinsulinemia is defined as insulin > 40 and represents a new
+observation from a randomly selected animal; therefore its predictive
+variance includes both residual and between-animal random-intercept variance.
+
+Memory use is controlled by separately chunking posterior draws and observed
+ACTH values. The chunked calculations use every retained posterior draw and
+every eligible ACTH observation without constructing a full
+draws-by-observations-by-cells array. Smaller chunks reduce peak memory at the
+cost of additional loop overhead.
+
+Reproducibility assumptions: input columns must match required_columns;
+insulin must be positive after parsing; season and sex values must match the
+prespecified factor levels; and CmdStan must be configured for cmdstanr. A
+saved brms fit is reused only when its model file has not changed. Outputs are
+written beneath OUTPUT_DIR and may overwrite files from a previous run.
 
 # Packages and Configuration
 
@@ -48,6 +91,14 @@ plot_colors <- c(
   "Female" = "#009E73", "Spayed" = "#CC79A7"
 )
 
+# Construct the shared ggplot2 theme used by all exported figures.
+#
+# Args:
+#   base_size: Base font size passed to ggplot2::theme_classic().
+#
+# Returns:
+#   A complete ggplot2 theme object with consistent typography, strips, grids,
+#   legend placement, and plot margins.
 publication_theme <- function(base_size = 12) {
   theme_classic(base_size = base_size) +
     theme(
@@ -65,6 +116,16 @@ publication_theme <- function(base_size = 12) {
     )
 }
 
+# Save a plot as a 300-dpi PNG and print it in the rendered report.
+#
+# Args:
+#   plot: A ggplot object.
+#   filename: Output filename relative to OUTPUT_DIR.
+#   width: Figure width in inches.
+#   height: Figure height in inches.
+#
+# Returns:
+#   The input plot invisibly, enabling optional downstream reuse.
 save_and_print_plot <- function(plot, filename, width = 8, height = 5.5) {
   ggsave(
     filename = out(filename), plot = plot,
@@ -88,6 +149,20 @@ set.seed(SEED)
 # Import and Prepare Data
 
 ```{r parse-assay-result}
+# Parse numeric assay results and classify censoring direction.
+#
+# Args:
+#   x: Vector of assay results. Values may be numeric-like strings and may
+#      contain "<" or ">" censoring symbols, commas, or surrounding whitespace.
+#   variable_name: Human-readable field name used in validation errors.
+#
+# Returns:
+#   A named list with numeric `value`, character `censor` (none/left/right),
+#   and cleaned character `original`. Missing tokens remain missing.
+#
+# Stops:
+#   If one value contains both censoring symbols or a nonmissing value cannot
+#   be converted to a finite number.
 parse_assay_result <- function(x, variable_name) {
   text <- trimws(as.character(x))
   text[text %in% c("", "NA", "N/A", ".")] <- NA_character_
@@ -116,6 +191,7 @@ parse_assay_result <- function(x, variable_name) {
 ```
 
 ```{r import-data}
+# Read the source exactly as supplied; semantic validation occurs below.
 raw_dat <- read.csv(
   DATA_FILE,
   stringsAsFactors = FALSE,
@@ -127,6 +203,7 @@ required_columns <- c(
   "INSULIN", "Season", "Patient Sex",
   "ACTH BASELINE", "Patient Animal ID"
 )
+# Fail early before any transformations if the input schema is incompatible.
 missing_columns <- setdiff(required_columns, names(raw_dat))
 if (length(missing_columns) > 0L) {
   stop("Missing required column(s): ", paste(missing_columns, collapse = ", "))
@@ -141,6 +218,7 @@ if (any(acth_parsed$censor != "none", na.rm = TRUE)) {
   stop("This analysis assumes ACTH is uncensored.")
 }
 
+# Normalize names and types, then apply the complete-case eligibility rules.
 dat <- raw_dat |>
   transmute(
     insulin_reported = insulin_parsed$original,
@@ -165,6 +243,7 @@ dat <- raw_dat |>
 
 if (nrow(dat) == 0L) stop("No valid observations remain after preparation.")
 
+# Store scaling constants so ACTH_z remains interpretable and reproducible.
 ACTH_mean <- mean(dat$ACTH)
 ACTH_sd <- sd(dat$ACTH)
 if (!is.finite(ACTH_sd) || ACTH_sd <= 0) stop("ACTH has no usable variation.")
@@ -297,6 +376,20 @@ invisible(gc())
 # Model Fitting
 
 ```{r fit-insulin}
+# Fit the censored Bayesian lognormal mixed-effects insulin model.
+#
+# Args:
+#   data: Prepared analysis data containing insulin, insulin_censor, season,
+#         sex, ACTH_z, and animal_id.
+#   chains: Number of MCMC chains.
+#   iter: Total iterations per chain, including warmup.
+#   warmup: Warmup iterations per chain.
+#   seed: Random seed supplied to brms.
+#   file: Optional brms model-cache path without a file extension.
+#   ...: Additional arguments forwarded to brms::brm(), such as control.
+#
+# Returns:
+#   A brmsfit object for the censored lognormal mixed-effects model.
 fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
                         seed = SEED, file = NULL, ...) {
   brm(
@@ -324,6 +417,7 @@ fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
 ```
 
 ```{r model-fitting}
+# Reuse an in-memory fit when available; otherwise fit or load the cached model.
 if (!exists("fits") || is.null(fits$censored)) {
   fits <- list(
     censored = fit_insulin(
@@ -342,6 +436,7 @@ invisible(gc())
 # Sampling Diagnostics
 
 ```{r diagnostics}
+# Require R-hat <= 1.01 and at least 100 effective draws per chain for both ESS metrics.
 number_of_chains <- nchains(fits$censored)
 rhat_threshold <- 1.01
 ess_per_chain_threshold <- 100L
@@ -393,9 +488,19 @@ invisible(gc())
 
 # Helper Functions
 
-For each posterior draw, the functions below average conditional predicted medians over every observed ACTH value. Computation occurs in ACTH chunks so no full draws-by-observations-by-cells array is retained.
-
 ```{r summarize-draw-vector}
+# For each posterior draw, the helper functions below average conditional
+# predicted medians over every observed ACTH value. Chunking prevents retention
+# of a full draws-by-observations-by-cells array.
+
+# Summarize one posterior draw vector with a median and central 95% interval.
+#
+# Args:
+#   x: Numeric vector of posterior draws.
+#   estimate_name: Name assigned to the posterior median.
+#
+# Returns:
+#   Named numeric vector: estimate, lo95, and hi95.
 summarize_draw_vector <- function(x, estimate_name = "estimate") {
   out <- c(
     median(x),
@@ -408,6 +513,15 @@ summarize_draw_vector <- function(x, estimate_name = "estimate") {
 ```
 
 ```{r summarize-columns}
+# Apply posterior summarization independently to each matrix column.
+#
+# Args:
+#   draw_matrix: Numeric matrix with posterior draws in rows and estimands in
+#                columns.
+#   estimate_name: Name assigned to each posterior median column.
+#
+# Returns:
+#   Data frame with one row per input column and estimate/lo95/hi95 fields.
 summarize_columns <- function(draw_matrix, estimate_name = "estimate") {
   ans <- as.data.frame(t(apply(
     draw_matrix, 2L, summarize_draw_vector,
@@ -419,6 +533,13 @@ summarize_columns <- function(draw_matrix, estimate_name = "estimate") {
 ```
 
 ```{r make-cell-grid}
+# Create the complete season-by-sex prediction grid.
+#
+# Args:
+#   data: Prepared data whose factor levels define valid seasons and sexes.
+#
+# Returns:
+#   Data frame containing typed season and sex factors plus a unique cell_id.
 make_cell_grid <- function(data) {
   expand.grid(
     season = levels(data$season),
@@ -439,6 +560,24 @@ make_cell_grid <- function(data) {
 # hyperinsulinemia calculation, total_sd integrates over both residual error
 # and the animal random-intercept distribution, representing a new observation
 # from a randomly selected animal.
+# Compute ACTH-standardized posterior estimands for every season-by-sex cell.
+#
+# Args:
+#   fit: Fitted brms censored lognormal model.
+#   data: Prepared analysis data; its empirical ACTH_z values define the target
+#         standardization distribution.
+#   draw_chunk_size: Maximum posterior draws processed together.
+#   acth_chunk_size: Maximum ACTH observations processed together.
+#   cutoff: Insulin threshold defining hyperinsulinemia.
+#
+# Returns:
+#   A list containing the cell grid, standardized conditional-median draws, and
+#   standardized hyperinsulinemia-probability draws.
+#
+# Details:
+#   Conditional medians exclude residual variation. Cutoff probabilities include
+#   residual sigma and random-intercept SD, representing a new observation from
+#   a randomly selected animal. Both calculations integrate over empirical ACTH.
 standardized_cell_draws <- function(fit, data,
                                     draw_chunk_size = 250L,
                                     acth_chunk_size = 1000L,
@@ -574,6 +713,16 @@ standardized_cell_draws <- function(fit, data,
 ```
 
 ```{r weighted-group-draws}
+# Marginalize cell-level posterior draws over season or sex.
+#
+# Args:
+#   cell_draws: Draws-by-cell numeric matrix.
+#   cell_grid: Cell metadata returned by make_cell_grid().
+#   group: Group retained in output; must be "season" or "sex".
+#   averaging_weights: Named weights for the complementary factor.
+#
+# Returns:
+#   Draws-by-group matrix of weighted standardized estimands.
 weighted_group_draws <- function(cell_draws, cell_grid, group,
                                  averaging_weights) {
   group_levels <- levels(cell_grid[[group]])
@@ -593,6 +742,20 @@ weighted_group_draws <- function(cell_draws, cell_grid, group,
 ```
 
 ```{r all-pairwise-ratios}
+# Calculate all unordered pairwise ratios from posterior draw columns.
+#
+# Args:
+#   draw_matrix: Draws-by-level matrix of positive estimands.
+#   strata: Optional one-row data frame identifying a containing stratum.
+#   numerator_label: Output column name for numerator levels.
+#   denominator_label: Output column name for denominator levels.
+#
+# Returns:
+#   Data frame with posterior median ratios, 95% credible intervals, and the
+#   posterior probability that each ratio exceeds 1.
+#
+# Details:
+#   For each combination, the second factor level is divided by the first.
 all_pairwise_ratios <- function(
   draw_matrix,
   strata = NULL,
@@ -636,10 +799,13 @@ all_pairwise_ratios <- function(
 
 # Standardized Predicted Medians
 
-The first table contains every season-by-sex cell. The next two marginalize over season or sex using their observed overall proportions. All three are standardized over the empirical ACTH distribution.
-
 ```{r predicted-median-tables}
+# The cell table retains every season-by-sex combination. The marginal season
+# and sex tables average over the complementary factor using its observed
+# overall proportions. All three estimands use the empirical ACTH distribution.
+
 standardization_start <- Sys.time()
+# This is the computationally intensive post-fitting step; it is run once and reused.
 standardized <- standardized_cell_draws(
   fit = fits$censored,
   data = dat,
@@ -765,11 +931,12 @@ save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.png", wi
 
 # Pairwise Ratios of Standardized Predicted Medians
 
-All ratios are calculated draw by draw before posterior summarization. The posterior probability above 1 is retained for every comparison.
-
 ## Season Pairwise Ratios
 
 ```{r season-ratios}
+# Calculate ratios within each posterior draw before summarization. This retains
+# posterior dependence and supports P(ratio > 1) for every comparison.
+
 season_ratios <- all_pairwise_ratios(
   season_median_draws,
   numerator_label = "numerator_season",
@@ -915,9 +1082,11 @@ save_and_print_plot(
 
 # Hyperinsulinemia Analysis
 
-This table estimates the probability of insulin greater than 40 for a new observation from a randomly selected animal, standardized over the observed ACTH distribution.
-
 ```{r hyperinsulinemia-table}
+# Estimate P(insulin > cutoff) for a new observation from a randomly selected
+# animal, standardized over the observed ACTH distribution.
+
+# Summarize each cell only after probabilities have been integrated draw by draw.
 hyperinsulinemia_by_cell <- bind_cols(
   cell_grid |> select(season, sex),
   data.frame(
@@ -962,9 +1131,10 @@ save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.png",
 
 # Coefficient Sensitivity Table
 
-The code is retained for future use but intentionally commented out while only the censored model is being fitted.
-
 ```{r sensitivity-coefficients, eval=FALSE}
+# Retain this code for a future multi-model sensitivity analysis. It is disabled
+# because the current script fits only the censored model.
+
 # sensitivity_coefficients <- bind_rows(lapply(names(fits), function(method) {
 #   fixed <- as.data.frame(fixef(fits[[method]], probs = c(0.025, 0.975)))
 #   data.frame(
@@ -987,9 +1157,10 @@ The code is retained for future use but intentionally commented out while only t
 
 # Final Cleanup
 
-Only the fitted model, prepared analysis data, configuration values, and small reusable helper objects are retained. The posterior-derived matrices are deleted after all CSV outputs are complete.
-
 ```{r final-cleanup}
+# Retain the fitted model, prepared data, configuration values, and small helper
+# objects. Remove posterior-derived matrices only after all tables are exported.
+
 rm(
   cell_median_draws,
   sex_median_draws,
@@ -1011,13 +1182,17 @@ invisible(gc())
 
 message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
 message("All retained posterior draws were used.")
+
+# INTERPRETATION NOTES ------------------------------------------------------
+# Model parameters are reported by summary(fits$censored) and are not duplicated
+# in a separate coefficient table. Predicted medians are population-standardized
+# averages of conditional medians over the empirical ACTH distribution.
+# Sex-specific predictions use the observed overall season distribution, while
+# season-specific predictions use the observed overall sex distribution.
+# Pairwise ratios compare standardized predicted medians; they are not odds
+# ratios. Hyperinsulinemia is insulin > 40, and its predicted probability
+# includes residual and between-animal random-intercept variation. Posterior
+# predictive checks are intentionally outside the scope of this version.
 ```
 
 # Interpretation Notes
-
-- Model parameters are reported by `summary(fits$censored)` and are not duplicated in a separate coefficient table.
-- Predicted medians are population-standardized averages of conditional medians over the empirical ACTH distribution.
-- Sex-specific predictions use the observed overall season distribution; season-specific predictions use the observed overall sex distribution.
-- Pairwise ratios are ratios of standardized predicted medians, not odds ratios.
-- Hyperinsulinemia is insulin greater than 40. Its predicted probability includes residual and between-animal random-intercept variation.
-- Posterior predictive checks and plotting code are intentionally omitted from this version.
