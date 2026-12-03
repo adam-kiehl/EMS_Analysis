@@ -144,7 +144,7 @@ stopifnot(
   is.factor(dat$sex)
 )
 
-gc(FALSE)
+invisible(gc())
 ```
 
 # Censoring Summary
@@ -164,7 +164,7 @@ print(cell_counts |> kable())
 
 rm(censoring_summary)
 rm(cell_counts)
-gc(FALSE)
+invisible(gc())
 ```
 
 # Model Fitting
@@ -209,7 +209,7 @@ if (!exists("fits") || is.null(fits$censored)) {
 }
 
 print(summary(fits$censored))
-gc(FALSE)
+invisible(gc())
 ```
 
 # Sampling Diagnostics
@@ -261,7 +261,7 @@ if (all(diagnostics$passes)) {
 }
 
 rm(diagnostics)
-gc(FALSE)
+invisible(gc())
 ```
 
 # Helper Functions
@@ -427,7 +427,7 @@ standardized_cell_draws <- function(fit, data,
     hyper_draws[draw_ids, ] <- hyper_sums / length(acth_values)
 
     rm(draw_ids, median_acth_sums, hyper_sums, total_sd, mean_exp_acth)
-    gc(FALSE)
+    invisible(gc())
   }
 
   close(progress)
@@ -525,7 +525,7 @@ cell_grid <- standardized$cell_grid
 cell_median_draws <- standardized$median_draws
 hyper_draws <- standardized$hyper_draws
 rm(standardized)
-gc(FALSE)
+invisible(gc())
 
 # Observed overall composition weights, deliberately held constant across
 # comparison groups so standardized contrasts are composition-adjusted.
@@ -550,7 +550,7 @@ write.csv(predicted_medians_by_season,
   out("predicted_medians_by_season.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 ## Sex Predicted Medians
@@ -570,7 +570,7 @@ write.csv(predicted_medians_by_sex,
   out("predicted_medians_by_sex.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 ## Cell Predicted Medians
@@ -585,7 +585,7 @@ write.csv(predicted_medians_by_cell,
   out("predicted_medians_by_season_sex.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 # Pairwise Ratios of Standardized Predicted Medians
@@ -602,7 +602,7 @@ season_ratios <- all_pairwise_ratios(
 )
 print(season_ratios |> kable())
 write.csv(season_ratios, out("pairwise_season_ratios.csv"), row.names = FALSE)
-gc(FALSE)
+invisible(gc())
 ```
 
 ## Sex Pairwise Ratios
@@ -615,7 +615,7 @@ sex_ratios <- all_pairwise_ratios(
 )
 print(sex_ratios |> kable())
 write.csv(sex_ratios, out("pairwise_sex_ratios.csv"), row.names = FALSE)
-gc(FALSE)
+invisible(gc())
 ```
 
 ## Season Within Sex Pairwise Ratios
@@ -637,7 +637,7 @@ write.csv(season_within_sex_ratios,
   out("pairwise_season_within_sex_ratios.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 ## Sex Within Season Pairwise Ratios
@@ -659,7 +659,7 @@ write.csv(sex_within_season_ratios,
   out("pairwise_sex_within_season_ratios.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 # Hyperinsulinemia Analysis
@@ -681,7 +681,7 @@ write.csv(hyperinsulinemia_by_cell,
   out("hyperinsulinemia_by_season_sex.csv"),
   row.names = FALSE
 )
-gc(FALSE)
+invisible(gc())
 ```
 
 # Coefficient Sensitivity Table
@@ -723,7 +723,7 @@ rm(
   season_weights,
   sex_weights
 )
-gc(FALSE)
+invisible(gc())
 
 message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
 message("All retained posterior draws were used.")
