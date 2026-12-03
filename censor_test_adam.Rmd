@@ -285,29 +285,50 @@ The table below flags any parameter with R-hat above 1.01, bulk effective sample
 
 ```{r diagnostics}
 collect_diagnostics <- function(fit, method) {
-  diagnostics <- posterior::summarise_draws(as_draws(fit)) |>
+  posterior::summarise_draws(posterior::as_draws(fit)) |>
+    as.data.frame() |>
+    tibble::as_tibble() |>
     transmute(
       method = method,
       variable = variable,
       rhat = rhat,
       ess_bulk = ess_bulk,
       ess_tail = ess_tail,
-      passes = is.finite(rhat) & rhat <= 1.01 &
-        ess_bulk >= 400 & ess_tail >= 400
+      passes = is.finite(rhat) &
+        rhat <= 1.01 &
+        is.finite(ess_bulk) &
+        ess_bulk >= 400 &
+        is.finite(ess_tail) &
+        ess_tail >= 400
     )
-  diagnostics
 }
 
-diagnostics <- bind_rows(lapply(names(fits), function(method) {
-  collect_diagnostics(fits[[method]], method)
-}))
+diagnostics <- bind_rows(
+  lapply(names(fits), function(method) {
+    collect_diagnostics(fits[[method]], method)
+  })
+) |>
+  tibble::as_tibble()
 
-print(diagnostics |> filter(!passes))
-write.csv(diagnostics, out("model_diagnostics.csv"), row.names = FALSE)
+failed_diagnostics <- diagnostics |>
+  filter(!passes)
 
-if (any(!diagnostics$passes)) {
-  warning("One or more parameters did not meet the prespecified R-hat/ESS screening thresholds. See model_diagnostics.csv.")
+if (nrow(failed_diagnostics) == 0L) {
+  message("All parameters passed the prespecified R-hat and ESS thresholds.")
+} else {
+  print(failed_diagnostics)
+  warning(
+    nrow(failed_diagnostics),
+    " parameter(s) did not meet the prespecified R-hat/ESS thresholds. ",
+    "See model_diagnostics.csv."
+  )
 }
+
+write.csv(
+  diagnostics,
+  out("model_diagnostics.csv"),
+  row.names = FALSE
+)
 ```
 
 # Posterior summaries
