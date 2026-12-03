@@ -37,10 +37,10 @@ if (!exists("SEED")) SEED <- 2026L
 dir.create(OUTPUT_DIR, showWarnings = FALSE, recursive = TRUE)
 out <- function(filename) file.path(OUTPUT_DIR, filename)
 
-# Post-fitting controls. Increasing N_POSTERIOR_DRAWS improves Monte Carlo
-# precision but also increases runtime and memory use. ACTH_CHUNK_SIZE limits
-# the size of temporary posterior_linpred matrices.
-N_POSTERIOR_DRAWS <- 1000L
+# Post-fitting controls. All retained posterior draws are used. Chunking both
+# posterior draws and ACTH observations bounds peak memory use; smaller chunks
+# use less memory but require more function calls and may take longer.
+POSTERIOR_DRAW_CHUNK_SIZE <- 250L
 ACTH_CHUNK_SIZE <- 1000L
 HYPERINSULINEMIA_CUTOFF <- 40
 
@@ -296,70 +296,121 @@ make_cell_grid <- function(data) {
 # hyperinsulinemia calculation, total_sd integrates over both residual error
 # and the animal random-intercept distribution, representing a new observation
 # from a randomly selected animal.
-standardized_cell_draws <- function(fit, data, draw_ids,
-                                    chunk_size = 1000L,
+standardized_cell_draws <- function(fit, data,
+                                    draw_chunk_size = 250L,
+                                    acth_chunk_size = 1000L,
                                     cutoff = 40) {
   cell_grid <- make_cell_grid(data)
-  n_draws <- length(draw_ids)
+  n_draws <- posterior::ndraws(fit)
   n_cells <- nrow(cell_grid)
 
-  median_sums <- matrix(0, nrow = n_draws, ncol = n_cells)
-  hyper_sums <- matrix(0, nrow = n_draws, ncol = n_cells)
-  colnames(median_sums) <- cell_grid$cell_id
-  colnames(hyper_sums) <- cell_grid$cell_id
+  # Only the final draw-by-cell results are retained. For example, 4,000 draws
+  # by 16 cells is small; large draw-by-observation matrices exist only briefly.
+  median_draws <- matrix(NA_real_, nrow = n_draws, ncol = n_cells)
+  hyper_draws <- matrix(NA_real_, nrow = n_draws, ncol = n_cells)
+  colnames(median_draws) <- cell_grid$cell_id
+  colnames(hyper_draws) <- cell_grid$cell_id
 
-  # Pull only the two distribution parameters needed below, rather than all
-  # posterior variables. This keeps the temporary draws object small.
   draw_variables <- posterior_variables(fit)
   sd_name <- grep("^sd_animal_id__Intercept$", draw_variables, value = TRUE)
   if (length(sd_name) != 1L || !"sigma" %in% draw_variables) {
     stop("Could not uniquely locate sigma and sd_animal_id__Intercept in the fit.")
   }
 
+  # Extract only sigma and the animal random-intercept SD for all draws. This
+  # object is tiny compared with prediction matrices and avoids repeated access.
   distribution_draws <- as.data.frame(
     posterior::as_draws_df(fit, variable = c("sigma", sd_name))
-  )[draw_ids, c("sigma", sd_name), drop = FALSE]
-
-  total_sd <- sqrt(
-    distribution_draws[["sigma"]]^2 + distribution_draws[[sd_name]]^2
-  )
-  rm(distribution_draws)
+  )[, c("sigma", sd_name), drop = FALSE]
 
   acth_values <- data$ACTH_z
-  starts <- seq.int(1L, length(acth_values), by = chunk_size)
+  draw_starts <- seq.int(1L, n_draws, by = draw_chunk_size)
+  acth_starts <- seq.int(1L, length(acth_values), by = acth_chunk_size)
+  total_steps <- length(draw_starts) * length(acth_starts)
+  completed_steps <- 0L
+  analysis_start <- Sys.time()
 
-  for (start in starts) {
-    idx <- start:min(start + chunk_size - 1L, length(acth_values))
-    acth_chunk <- acth_values[idx]
+  message(
+    "Standardizing ", n_draws, " posterior draws over ",
+    length(acth_values), " observed ACTH values in ",
+    length(draw_starts), " draw chunks and ", length(acth_starts),
+    " ACTH chunks."
+  )
+  progress <- txtProgressBar(min = 0, max = total_steps, style = 3)
 
-    for (cell_index in seq_len(n_cells)) {
-      newdata <- data.frame(
-        season = factor(cell_grid$season[cell_index], levels = levels(data$season)),
-        sex = factor(cell_grid$sex[cell_index], levels = levels(data$sex)),
-        ACTH_z = acth_chunk
+  for (draw_start in draw_starts) {
+    draw_ids <- draw_start:min(draw_start + draw_chunk_size - 1L, n_draws)
+    median_sums <- matrix(0, nrow = length(draw_ids), ncol = n_cells)
+    hyper_sums <- matrix(0, nrow = length(draw_ids), ncol = n_cells)
+
+    total_sd <- sqrt(
+      distribution_draws[["sigma"]][draw_ids]^2 +
+        distribution_draws[[sd_name]][draw_ids]^2
+    )
+
+    for (acth_start in acth_starts) {
+      idx <- acth_start:min(
+        acth_start + acth_chunk_size - 1L,
+        length(acth_values)
       )
+      acth_chunk <- acth_values[idx]
 
-      mu <- posterior_linpred(
-        fit,
-        newdata = newdata,
-        re_formula = NA,
-        draw_ids = draw_ids,
-        transform = FALSE
-      )
+      for (cell_index in seq_len(n_cells)) {
+        newdata <- data.frame(
+          season = factor(cell_grid$season[cell_index],
+            levels = levels(data$season)
+          ),
+          sex = factor(cell_grid$sex[cell_index],
+            levels = levels(data$sex)
+          ),
+          ACTH_z = acth_chunk
+        )
 
-      median_sums[, cell_index] <- median_sums[, cell_index] + rowSums(exp(mu))
-      hyper_sums[, cell_index] <- hyper_sums[, cell_index] +
-        rowSums(1 - pnorm((log(cutoff) - mu) / total_sd))
+        mu <- posterior_linpred(
+          fit,
+          newdata = newdata,
+          re_formula = NA,
+          draw_ids = draw_ids,
+          transform = FALSE
+        )
 
-      rm(newdata, mu)
+        median_sums[, cell_index] <- median_sums[, cell_index] +
+          rowSums(exp(mu))
+        hyper_sums[, cell_index] <- hyper_sums[, cell_index] +
+          rowSums(1 - pnorm((log(cutoff) - mu) / total_sd))
+
+        rm(newdata, mu)
+      }
+
+      completed_steps <- completed_steps + 1L
+      setTxtProgressBar(progress, completed_steps)
+      gc(FALSE)
     }
+
+    median_draws[draw_ids, ] <- median_sums / length(acth_values)
+    hyper_draws[draw_ids, ] <- hyper_sums / length(acth_values)
+
+    elapsed <- difftime(Sys.time(), analysis_start, units = "mins")
+    message(
+      "\nCompleted posterior draws ", min(draw_ids), "-", max(draw_ids),
+      " of ", n_draws, "; elapsed ", round(as.numeric(elapsed), 1), " min."
+    )
+    rm(median_sums, hyper_sums, total_sd, draw_ids)
     gc(FALSE)
   }
 
+  close(progress)
+  message(
+    "Standardization complete; total elapsed time: ",
+    round(as.numeric(difftime(Sys.time(), analysis_start, units = "mins")), 1),
+    " min."
+  )
+  rm(distribution_draws)
+
   list(
     cell_grid = cell_grid,
-    median_draws = median_sums / length(acth_values),
-    hyper_draws = hyper_sums / length(acth_values)
+    median_draws = median_draws,
+    hyper_draws = hyper_draws
   )
 }
 
@@ -410,14 +461,12 @@ all_pairwise_ratios <- function(draw_matrix, strata = NULL,
 The first table contains every season-by-sex cell. The next two marginalize over season or sex using their observed overall proportions. All three are standardized over the empirical ACTH distribution.
 
 ```{r predicted-median-tables}
-n_available <- posterior::ndraws(fits$censored)
-draw_ids <- sort(sample.int(n_available, min(N_POSTERIOR_DRAWS, n_available)))
-
+standardization_start <- Sys.time()
 standardized <- standardized_cell_draws(
   fit = fits$censored,
   data = dat,
-  draw_ids = draw_ids,
-  chunk_size = ACTH_CHUNK_SIZE,
+  draw_chunk_size = POSTERIOR_DRAW_CHUNK_SIZE,
+  acth_chunk_size = ACTH_CHUNK_SIZE,
   cutoff = HYPERINSULINEMIA_CUTOFF
 )
 
@@ -593,13 +642,14 @@ rm(
   sex_median_draws,
   season_median_draws,
   cell_grid,
-  draw_ids,
+  standardization_start,
   season_weights,
   sex_weights
 )
 gc()
 
 message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
+message("All retained posterior draws were used.")
 ```
 
 # Interpretation notes
