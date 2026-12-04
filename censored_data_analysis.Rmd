@@ -66,6 +66,7 @@ library(dplyr)
 library(ggplot2)
 library(knitr)
 library(posterior)
+library(rstan)
 library(tidyr)
 
 options(
@@ -197,7 +198,7 @@ raw_dat <- read.csv(
   stringsAsFactors = FALSE,
   check.names = FALSE,
   na.strings = c("", "NA", "N/A", ".")
-)[, -1]
+)
 
 required_columns <- c(
   "INSULIN", "Season", "Patient Sex",
@@ -390,7 +391,7 @@ invisible(gc())
 #
 # Returns:
 #   A brmsfit object for the censored lognormal mixed-effects model.
-fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
+fit_insulin <- function(data, chains = 4, iter = 1350, warmup = 1000,
                         seed = SEED, file = NULL, ...) {
   brm(
     formula = bf(
@@ -417,19 +418,33 @@ fit_insulin <- function(data, chains = 4, iter = 2000, warmup = 1000,
 ```
 
 ```{r model-fitting}
-# Reuse an in-memory fit when available; otherwise fit or load the cached model.
-if (!exists("fits") || is.null(fits$censored)) {
-  fits <- list(
-    censored = fit_insulin(
-      dat,
-      file = out("fit_censored")
-    )
-  )
-} else {
+# Reuse an in-memory fit when available; otherwise load the cached model
+# from disk or fit a new model.
+fit_cache <- file.path(OUTPUT_DIR, "fit_censored.rds")
+
+if (exists("fits") && !is.null(fits$censored)) {
   message("Using existing fits$censored; model fitting was skipped.")
+} else if (file.exists(fit_cache)) {
+  message("Loading cached censored model from: ", fit_cache)
+  # Preserve any other models already stored in fits.
+  if (!exists("fits") || !is.list(fits)) {
+    fits <- list()
+  }
+  fits$censored <- readRDS(fit_cache)
+} else {
+  message("No existing or cached censored model found; fitting the model.")
+  # Preserve any other models already stored in fits.
+  if (!exists("fits") || !is.list(fits)) {
+    fits <- list()
+  }
+  fits$censored <- fit_insulin(
+    dat,
+    file = out("fit_censored")
+  )
 }
 
 print(summary(fits$censored))
+
 invisible(gc())
 ```
 
@@ -1182,17 +1197,16 @@ invisible(gc())
 
 message("Post-fitting tables written to: ", normalizePath(OUTPUT_DIR))
 message("All retained posterior draws were used.")
-
-# INTERPRETATION NOTES ------------------------------------------------------
-# Model parameters are reported by summary(fits$censored) and are not duplicated
-# in a separate coefficient table. Predicted medians are population-standardized
-# averages of conditional medians over the empirical ACTH distribution.
-# Sex-specific predictions use the observed overall season distribution, while
-# season-specific predictions use the observed overall sex distribution.
-# Pairwise ratios compare standardized predicted medians; they are not odds
-# ratios. Hyperinsulinemia is insulin > 40, and its predicted probability
-# includes residual and between-animal random-intercept variation. Posterior
-# predictive checks are intentionally outside the scope of this version.
 ```
 
 # Interpretation Notes
+
+Model parameters are reported by summary(fits$censored) and are not duplicated
+in a separate coefficient table. Predicted medians are population-standardized
+averages of conditional medians over the empirical ACTH distribution.
+Sex-specific predictions use the observed overall season distribution, while
+season-specific predictions use the observed overall sex distribution.
+Pairwise ratios compare standardized predicted medians; they are not odds
+ratios. Hyperinsulinemia is insulin > 40, and its predicted probability
+includes residual and between-animal random-intercept variation. Posterior
+predictive checks are intentionally outside the scope of this version.
