@@ -12,7 +12,7 @@ output:
 
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
-Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
+Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, patient age, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
 
 The principal estimands intentionally match the original analysis:
 
@@ -38,7 +38,7 @@ library(knitr)
 library(Matrix)
 library(mvtnorm)
 
-if (!exists("DATA_FILE")) DATA_FILE <- "./ems_dataset_continuous_censored_acth.csv"
+if (!exists("DATA_FILE")) DATA_FILE <- "./ems_dataset_continuous_censored_acth_age.csv"
 if (!exists("SEED")) SEED <- 42L
 if (!exists("OPENMP_THREADS")) {
   detected_cores <- parallel::detectCores(logical = FALSE)
@@ -122,8 +122,11 @@ parse_assay <- function(x, nm) {
   list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
 }
 raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
-req <- c("INSULIN", "Season", "Patient Sex", "ACTH BASELINE", "AnimalID")
+req <- c("INSULIN", "Season", "Patient Sex", "Patient Age", "ACTH BASELINE", "AnimalID")
 if (!all(req %in% names(raw))) stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
+if (any(!is.na(raw[["Patient Age"]]) & !is.finite(suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]]))))))) {
+  warning("Some non-missing Patient Age values could not be parsed as numeric and will be excluded.")
+}
 i <- parse_assay(raw[["INSULIN"]], "INSULIN")
 a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
 dat <- tibble(
@@ -132,9 +135,10 @@ dat <- tibble(
   acth = a$value, acth_censor = a$censor, acth_reported = a$original,
   season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
   sex = factor(trimws(raw[["Patient Sex"]]), levels = c("Castrate", "Male", "Female", "Spayed")),
+  age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
   animal_id = factor(trimws(as.character(raw$AnimalID)))
 ) |>
-  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, !is.na(season), !is.na(sex), !is.na(animal_id)) |>
+  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, is.finite(age), !is.na(season), !is.na(sex), !is.na(animal_id)) |>
   droplevels()
 exact_x <- log(dat$acth[dat$acth_censor == "none"])
 LOG_ACTH_CENTER <- mean(exact_x)
@@ -200,7 +204,7 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
 Xy <- model.matrix(~ season * sex, dat)
-Xx <- model.matrix(~ season + sex, dat)
+Xx <- model.matrix(~ season + sex + age, dat)
 left_rows <- which(dat$acth_censor == "left")
 right_rows <- which(dat$acth_censor == "right")
 crows <- c(left_rows, right_rows)
