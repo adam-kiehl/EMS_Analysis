@@ -243,6 +243,7 @@ zzOLD/
 analysis_outputs/*
 !analysis_outputs/.gitkeep
 analysis_outputs_acth/*
+analysis_outputs_acth_tmb/*
 
 # Mac
 .DS_Store
