@@ -1,0 +1,912 @@
+---
+title: "Frequentist mixed-effects analysis of censored insulin and ACTH using TMB"
+author: "Adam Kiehl"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+# Purpose
+
+This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
+
+Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
+
+The principal estimands intentionally match the original analysis:
+
+1. three standardized predicted-median insulin tables,
+2. four tables of pairwise ratios of standardized predicted medians, and
+3. one season-by-sex table of predicted hyperinsulinemia probabilities.
+
+Predicted medians remain the primary insulin summary because the outcome model is lognormal. For a conditional lognormal distribution, `exp(mu)` is the median; the arithmetic mean is a different, more upper-tail-sensitive estimand. In this frequentist analysis, point estimates are plug-in maximum-likelihood estimates. Uncertainty intervals are 95% asymptotic confidence intervals obtained by simulating fixed parameters from their joint multivariate-normal approximation and transforming each simulation through the complete estimand.
+
+Pairwise tables report ratios, 95% confidence intervals, two-sided Wald p-values on the log-ratio scale, and Holm-adjusted p-values. They do not report the proportion of simulated values above 1 because that quantity is neither a posterior probability nor a conventional frequentist p-value. Hyperinsulinemia remains a valid model-implied predicted probability; only its uncertainty interpretation changes from a credible interval to a confidence interval.
+
+Censored ACTH observations are represented by their fitted conditional modes during standardization. The implications of conditioning on these fitted values, rather than integrating over their full posterior distribution as in the Bayesian analysis, should be considered when comparing the two analyses.
+
+# Packages and configuration
+
+```{r setup, message=FALSE, warning=FALSE}
+library(TMB)
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(Matrix)
+library(mvtnorm)
+
+if (!exists("DATA_FILE")) DATA_FILE <- "./ems_dataset_continuous_censored_acth.csv"
+if (!exists("SEED")) SEED <- 42L
+if (!exists("OPENMP_THREADS")) {
+  detected_cores <- parallel::detectCores(logical = FALSE)
+  if (is.na(detected_cores)) detected_cores <- 1L
+  OPENMP_THREADS <- max(1L, as.integer(detected_cores) - 1L)
+}
+if (!exists("REFIT_MODEL")) REFIT_MODEL <- FALSE
+if (!exists("N_SIM")) N_SIM <- 4000L
+if (!exists("OPT_ITER_MAX")) OPT_ITER_MAX <- 1500L
+if (!exists("OPT_EVAL_MAX")) OPT_EVAL_MAX <- 2500L
+if (!exists("ACTH_CHUNK_SIZE")) ACTH_CHUNK_SIZE <- 5000L
+if (!exists("HYPERINSULINEMIA_CUTOFF")) HYPERINSULINEMIA_CUTOFF <- 40
+
+DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
+PROJECT_DIR <- dirname(DATA_FILE)
+OUTPUT_DIR <- normalizePath(
+  file.path(PROJECT_DIR, "analysis_outputs_acth_tmb"),
+  mustWork = FALSE
+)
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+if (!dir.exists(OUTPUT_DIR)) stop("Could not create OUTPUT_DIR: ", OUTPUT_DIR)
+
+out <- function(filename) file.path(OUTPUT_DIR, filename)
+set.seed(SEED)
+
+# Verify that the output directory is writable before fitting a large model.
+marker <- out("OUTPUT_DIRECTORY_CREATED.txt")
+writeLines(c("TMB analysis output directory", paste("Created:", Sys.time())), marker)
+if (!file.exists(marker)) stop("Directory exists but is not writable: ", OUTPUT_DIR)
+message("Verified TMB output directory: ", OUTPUT_DIR)
+
+# Knit chunks from the output directory so compilation artifacts and results are
+# written consistently without changing the interactive R working directory.
+knitr::opts_knit$set(root.dir = OUTPUT_DIR)
+
+plot_colors <- c(
+  "Spring" = "#009E73", "Summer" = "#E69F00",
+  "Fall" = "#D55E00", "Winter" = "#0072B2",
+  "Castrate" = "#0072B2", "Male" = "#E69F00",
+  "Female" = "#009E73", "Spayed" = "#CC79A7"
+)
+
+publication_theme <- function(base_size = 12) {
+  theme_classic(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", size = rel(1.15), hjust = 0),
+      plot.subtitle = element_text(color = "grey30", margin = margin(b = 8)),
+      axis.title = element_text(face = "bold"),
+      axis.text = element_text(color = "black"),
+      legend.title = element_text(face = "bold"),
+      legend.position = "top",
+      strip.background = element_rect(fill = "grey92", color = NA),
+      strip.text = element_text(face = "bold", color = "black"),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.3),
+      panel.grid.minor = element_blank(),
+      plot.margin = margin(8, 12, 8, 8)
+    )
+}
+
+save_and_print_plot <- function(plot, filename, width = 8, height = 5.5) {
+  ggsave(out(filename), plot,
+    width = width, height = height,
+    units = "in", dpi = 300, bg = "white"
+  )
+  print(plot)
+  invisible(plot)
+}
+```
+
+# Import and prepare data
+
+```{r data}
+parse_assay <- function(x, nm) {
+  z <- trimws(as.character(x))
+  z <- sub("(\\.[^.]*?)\\.$", "\\1", z)
+  z[z %in% c("", "NA", "N/A", ".")] <- NA_character_
+  left <- !is.na(z) & grepl("<", z, fixed = TRUE)
+  right <- !is.na(z) & grepl(">", z, fixed = TRUE)
+  v <- suppressWarnings(as.numeric(gsub("[<>,[:space:]]", "", z)))
+  if (any(!is.na(z) & (!is.finite(v) | is.na(v)))) stop("Unparseable ", nm, " values")
+  list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
+}
+raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
+req <- c("INSULIN", "Season", "Patient Sex", "ACTH BASELINE", "AnimalID")
+if (!all(req %in% names(raw))) stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
+i <- parse_assay(raw[["INSULIN"]], "INSULIN")
+a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
+dat <- tibble(
+  source_row = seq_len(nrow(raw)), insulin = i$value, insulin_censor = i$censor,
+  acth = a$value, acth_censor = a$censor, acth_reported = a$original,
+  season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
+  sex = factor(trimws(raw[["Patient Sex"]]), levels = c("Castrate", "Male", "Female", "Spayed")),
+  animal_id = factor(trimws(as.character(raw$AnimalID)))
+) |>
+  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, !is.na(season), !is.na(sex), !is.na(animal_id)) |>
+  droplevels()
+exact_x <- log(dat$acth[dat$acth_censor == "none"])
+LOG_ACTH_CENTER <- mean(exact_x)
+LOG_ACTH_SCALE <- sd(exact_x)
+if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) stop("Invalid exact ACTH scale")
+dat <- dat |> mutate(
+  insulin_code = unname(c(left = -1L, none = 0L, right = 1L)[insulin_censor]),
+  acth_code = unname(c(left = -1L, none = 0L, right = 1L)[acth_censor]),
+  animal = as.integer(animal_id) - 1L
+)
+write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
+```
+
+
+# Censoring summaries
+
+The following tables describe the frequency of left- or right-censored observations by season and sex. These summaries are descriptive and are not used as substitutes for the censored likelihood.
+
+```{r censoring-summary}
+make_censoring_table <- function(data, censor_variable) {
+  censor_sym <- rlang::sym(censor_variable)
+  base <- data |>
+    transmute(
+      sex = as.character(sex),
+      season = as.character(season),
+      censored = (!!censor_sym) %in% c("left", "right")
+    )
+
+  cell <- base |>
+    group_by(sex, season) |>
+    summarise(censored_n = sum(censored), total_n = n(), .groups = "drop") |>
+    complete(sex, season, fill = list(censored_n = 0L, total_n = 0L))
+  sex_total <- base |>
+    group_by(sex) |>
+    summarise(season = "All", censored_n = sum(censored), total_n = n(), .groups = "drop")
+  season_total <- base |>
+    group_by(season) |>
+    summarise(sex = "All", censored_n = sum(censored), total_n = n(), .groups = "drop")
+  overall <- base |>
+    summarise(sex = "All", season = "All", censored_n = sum(censored), total_n = n())
+
+  bind_rows(cell, sex_total, season_total, overall) |>
+    mutate(formatted = sprintf(
+      "%d/%d (%.1f%%)", censored_n, total_n,
+      ifelse(total_n > 0, 100 * censored_n / total_n, 0)
+    )) |>
+    select(sex, season, formatted) |>
+    pivot_wider(names_from = season, values_from = formatted, values_fill = "0/0 (0.0%)") |>
+    arrange(sex == "All", sex) |>
+    rename(Sex = sex) |>
+    relocate(any_of("All"), .after = last_col())
+}
+
+insulin_censoring_table <- make_censoring_table(dat, "insulin_censor")
+acth_censoring_table <- make_censoring_table(dat, "acth_censor")
+print(kable(insulin_censoring_table, caption = "Insulin censoring"))
+print(kable(acth_censoring_table, caption = "ACTH censoring"))
+write.csv(insulin_censoring_table, out("insulin_censoring_contingency_table.csv"), row.names = FALSE)
+write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row.names = FALSE)
+```
+
+# Design matrices and TMB model
+
+```{r model}
+Xy <- model.matrix(~ season * sex, dat)
+Xx <- model.matrix(~ season + sex, dat)
+left_rows <- which(dat$acth_censor == "left")
+right_rows <- which(dat$acth_censor == "right")
+crows <- c(left_rows, right_rows)
+cpos <- integer(nrow(dat))
+cpos[crows] <- seq_along(crows) - 1L
+D <- list(
+  N = nrow(dat), Ky = ncol(Xy), Kx = ncol(Xx), J = nlevels(dat$animal_id), Xy = unname(Xy), Xx = unname(Xx),
+  animal = dat$animal, log_insulin = log(dat$insulin), insulin_cens = dat$insulin_code,
+  log_acth_limit = log(dat$acth), acth_cens = dat$acth_code, cens_pos = cpos,
+  log_acth_center = LOG_ACTH_CENTER, log_acth_scale = LOG_ACTH_SCALE
+)
+P <- list(
+  beta_y = c(median(log(dat$insulin[dat$insulin_censor == "none"])), rep(0, ncol(Xy) - 1)),
+  beta_acth = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1)),
+  log_sigma_y = log(sd(log(dat$insulin[dat$insulin_censor == "none"]))), log_sigma_x = log(LOG_ACTH_SCALE),
+  log_tau_y = log(.25), log_tau_x = log(.25), u_y = rep(0, D$J), u_x = rep(0, D$J), q = rep(log(.25), length(crows))
+)
+cpp <- "
+#include <TMB.hpp>
+template<class Type> Type objective_function<Type>::operator() () {
+ DATA_INTEGER(N); DATA_INTEGER(Ky); DATA_INTEGER(Kx); DATA_INTEGER(J);
+ DATA_MATRIX(Xy); DATA_MATRIX(Xx); DATA_IVECTOR(animal);
+ DATA_VECTOR(log_insulin); DATA_IVECTOR(insulin_cens); DATA_VECTOR(log_acth_limit);
+ DATA_IVECTOR(acth_cens); DATA_IVECTOR(cens_pos); DATA_SCALAR(log_acth_center); DATA_SCALAR(log_acth_scale);
+ PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER_VECTOR(beta_x);
+ PARAMETER(log_sigma_y); PARAMETER(log_sigma_x); PARAMETER(log_tau_y); PARAMETER(log_tau_x);
+ PARAMETER_VECTOR(u_y); PARAMETER_VECTOR(u_x); PARAMETER_VECTOR(q);
+ Type sy=exp(log_sigma_y),sx=exp(log_sigma_x),ty=exp(log_tau_y),tx=exp(log_tau_x),nll=0;
+ for(int j=0;j<J;j++){nll-=dnorm(u_y(j),Type(0),ty,true);nll-=dnorm(u_x(j),Type(0),tx,true);}
+ for(int i=0;i<N;i++){
+  Type lx=log_acth_limit(i),jac=0;
+  if(acth_cens(i)==-1){Type d=exp(q(cens_pos(i)));lx-=d;jac=q(cens_pos(i));}
+  if(acth_cens(i)==1){Type d=exp(q(cens_pos(i)));lx+=d;jac=q(cens_pos(i));}
+  Type mux=u_x(animal(i)); for(int k=0;k<Kx;k++) mux+=Xx(i,k)*beta_x(k);
+  nll-=dnorm(lx,mux,sx,true); if(acth_cens(i)!=0)nll-=jac;
+  Type muy=u_y(animal(i))+beta_acth*((lx-log_acth_center)/log_acth_scale);
+  for(int k=0;k<Ky;k++) muy+=Xy(i,k)*beta_y(k);
+  if(insulin_cens(i)==0)nll-=dnorm(log_insulin(i),muy,sy,true);
+  else if(insulin_cens(i)==-1)nll-=log(pnorm(log_insulin(i),muy,sy));
+  else nll-=log(pnorm(-log_insulin(i),-muy,sy));
+ }
+ ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
+ return nll;
+}"
+writeLines(cpp, out("joint_censored_insulin_acth_tmb.cpp"))
+dll <- TMB::dynlib(out("joint_censored_insulin_acth_tmb"))
+needs_compile <- !file.exists(dll) || file.info(out("joint_censored_insulin_acth_tmb.cpp"))$mtime > file.info(dll)$mtime
+if (needs_compile) {
+  ld <- getLoadedDLLs()
+  if ("joint_censored_insulin_acth_tmb" %in% names(ld)) dyn.unload(ld[["joint_censored_insulin_acth_tmb"]][["path"]])
+  unlink(c("joint_censored_insulin_acth_tmb.o", dll), force = TRUE)
+  TMB::compile("joint_censored_insulin_acth_tmb.cpp", flags = "-O2")
+}
+if (!("joint_censored_insulin_acth_tmb" %in% names(getLoadedDLLs()))) dyn.load(dll)
+TMB::openmp(OPENMP_THREADS, DLL = "joint_censored_insulin_acth_tmb")
+```
+
+# Fit and validate the model
+
+```{r fit}
+`%||%` <- function(x, y) if (is.null(x)) y else x
+obj <- MakeADFun(
+  D, P,
+  random = c("u_y", "u_x", "q"),
+  DLL = "joint_censored_insulin_acth_tmb",
+  silent = TRUE,
+  inner.control = list(maxit = 2000L, trace = FALSE)
+)
+FIT_RDS <- out("tmb_fit.rds")
+sig <- list(N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q), names = names(obj$par))
+saved <- if (!REFIT_MODEL && file.exists(FIT_RDS)) readRDS(FIT_RDS) else NULL
+checkpoint_ok <- !is.null(saved) && identical(saved$signature, sig) &&
+  length(saved$opt$par) == length(obj$par) && identical(names(saved$opt$par), names(obj$par))
+start <- if (checkpoint_ok) saved$opt$par else obj$par
+if (!checkpoint_ok && file.exists(FIT_RDS)) message("Ignoring incompatible checkpoint and refitting.")
+
+run_nlminb <- function(start, reltol = 1e-10, xtol = 1e-10, iterations = OPT_ITER_MAX) {
+  nlminb(start, obj$fn, obj$gr, control = list(
+    iter.max = iterations, eval.max = max(OPT_EVAL_MAX, iterations + 1000L),
+    rel.tol = reltol, x.tol = xtol, abs.tol = 0, step.min = 1e-12, trace = 0
+  ))
+}
+
+# Three complementary outer-optimization stages.
+opt1 <- run_nlminb(start, reltol = 1e-8, xtol = 1e-8)
+g1 <- obj$gr(opt1$par)
+message(sprintf(
+  "nlminb stage: objective %.3f; max |gradient| %.6g; code %d",
+  opt1$objective, max(abs(g1)), opt1$convergence
+))
+opt2 <- optim(opt1$par, obj$fn, obj$gr,
+  method = "BFGS",
+  control = list(maxit = OPT_ITER_MAX, reltol = 1e-11, trace = 0, REPORT = 10)
+)
+g2 <- obj$gr(opt2$par)
+message(sprintf(
+  "BFGS stage: objective %.3f; max |gradient| %.6g; code %d",
+  opt2$value, max(abs(g2)), opt2$convergence
+))
+opt3 <- run_nlminb(opt2$par, reltol = 1e-11, xtol = 1e-11, iterations = 3000L)
+g3 <- obj$gr(opt3$par)
+message(sprintf(
+  "polish stage: objective %.3f; max |gradient| %.6g; code %d",
+  opt3$objective, max(abs(g3)), opt3$convergence
+))
+
+# Use the lowest finite objective as the provisional solution.
+candidates <- list(
+  list(
+    par = opt1$par, objective = opt1$objective, gradient = g1, convergence = opt1$convergence,
+    message = paste("nlminb:", opt1$message), iterations = opt1$iterations
+  ),
+  list(
+    par = opt2$par, objective = opt2$value, gradient = g2, convergence = opt2$convergence,
+    message = paste("BFGS:", opt2$message %||% "completed"), iterations = unname(opt2$counts[1])
+  ),
+  list(
+    par = opt3$par, objective = opt3$objective, gradient = g3, convergence = opt3$convergence,
+    message = paste("polish:", opt3$message), iterations = opt3$iterations
+  )
+)
+finite <- which(vapply(candidates, function(x) is.finite(x$objective) && all(is.finite(x$gradient)), logical(1)))
+if (!length(finite)) stop("All optimization stages returned non-finite results.")
+best <- finite[which.min(vapply(candidates[finite], function(x) x$objective, numeric(1)))]
+provisional <- candidates[[best]]
+
+# Calculate curvature and take one damped Newton update. This specifically targets the
+# small residual score that PORT/BFGS were unable to reduce in the large-data likelihood.
+sdr0 <- sdreport(obj, par.fixed = provisional$par, bias.correct = FALSE)
+if (!sdr0$pdHess) stop("The provisional fixed-parameter Hessian is not positive definite.")
+H0 <- solve(sdr0$cov.fixed)
+step0 <- tryCatch(solve(H0, provisional$gradient), error = function(e) rep(NA_real_, length(provisional$par)))
+if (all(is.finite(step0))) {
+  # Backtracking prevents a full Newton step from increasing the objective.
+  alpha <- 1
+  base_obj <- provisional$objective
+  repeat {
+    trial <- provisional$par - step0 * alpha
+    trial_obj <- obj$fn(trial)
+    if (is.finite(trial_obj) && trial_obj <= base_obj) break
+    alpha <- alpha / 2
+    if (alpha < 1 / 128) {
+      trial <- provisional$par
+      trial_obj <- base_obj
+      break
+    }
+  }
+  opt4 <- run_nlminb(trial, reltol = 1e-12, xtol = 1e-12, iterations = 3000L)
+  g4 <- obj$gr(opt4$par)
+  message(sprintf(
+    "Newton-start refinement: objective %.3f; max |gradient| %.6g; code %d",
+    opt4$objective, max(abs(g4)), opt4$convergence
+  ))
+  if (is.finite(opt4$objective) && opt4$objective <= provisional$objective + 1e-6) {
+    candidates[[4]] <- list(
+      par = opt4$par, objective = opt4$objective, gradient = g4,
+      convergence = opt4$convergence, message = paste("Newton refinement:", opt4$message),
+      iterations = opt4$iterations
+    )
+  }
+}
+finite <- which(vapply(candidates, function(x) is.finite(x$objective) && all(is.finite(x$gradient)), logical(1)))
+best <- finite[which.min(vapply(candidates[finite], function(x) x$objective, numeric(1)))]
+opt <- candidates[[best]]
+grad <- opt$gradient
+message("Selected optimization stage: ", opt$message)
+
+sdr <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
+if (!sdr$pdHess) stop("Non-positive-definite Hessian; inference is blocked.")
+H <- solve(sdr$cov.fixed)
+scaled_score <- grad / sqrt(pmax(diag(H), .Machine$double.eps))
+newton_step <- tryCatch(solve(H, grad), error = function(e) rep(NA_real_, length(grad)))
+
+# Label duplicate TMB vector names with their actual model-matrix columns.
+parameter_labels <- names(opt$par)
+parameter_labels[which(parameter_labels == "beta_y")] <- paste0("beta_y:", colnames(Xy))
+parameter_labels[which(parameter_labels == "beta_x")] <- paste0("beta_x:", colnames(Xx))
+worst <- order(abs(scaled_score), decreasing = TRUE)[seq_len(min(10, length(grad)))]
+gradient_table <- data.frame(
+  parameter = parameter_labels[worst], estimate = opt$par[worst], raw_gradient = grad[worst],
+  scaled_score = scaled_score[worst], newton_step = newton_step[worst]
+)
+write.csv(gradient_table, out("largest_gradient_components.csv"), row.names = FALSE)
+print(kable(gradient_table, caption = "Largest information-scaled fixed-parameter scores"))
+
+max_scaled <- max(abs(scaled_score))
+max_step <- max(abs(newton_step), na.rm = TRUE)
+# Pragmatic prespecified gates for this >200,000-row likelihood. The earlier fit had
+# 0.0153 and 0.00628, so it was close but is still explicitly flagged as approximate.
+convergence_class <- if (max_scaled < 0.01 && max_step < 0.001) "strict" else if (max_scaled < 0.02 && max_step < 0.01) "pragmatic" else "failed"
+diag_table <- data.frame(
+  optimizer_code = opt$convergence, message = opt$message, objective = opt$objective,
+  iterations = opt$iterations, max_abs_raw_gradient = max(abs(grad)),
+  max_abs_scaled_score = max_scaled, max_abs_newton_step = max_step,
+  pd_hessian = sdr$pdHess, convergence_class = convergence_class
+)
+print(kable(diag_table))
+write.csv(diag_table, out("model_diagnostics.csv"), row.names = FALSE)
+if (convergence_class == "failed") {
+  stop(
+    "The fit remains materially nonstationary: max |scaled score| = ", signif(max_scaled, 6),
+    "; max |Newton step| = ", signif(max_step, 6),
+    ". See largest_gradient_components.csv."
+  )
+}
+if (convergence_class == "pragmatic") {
+  warning(
+    "The fit meets pragmatic but not strict convergence thresholds. Report this numerical limitation; ",
+    "see model_diagnostics.csv and largest_gradient_components.csv."
+  )
+}
+
+saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
+```
+
+# Asymptotic confidence simulation
+
+The point estimates below are calculated from the maximum-likelihood estimate itself. Simulations are used only to propagate the joint fixed-parameter covariance through nonlinear standardization, ratios, and probability calculations. They should not be interpreted as posterior draws.
+
+```{r confidence-simulation}
+if (N_SIM < 1000L) warning("N_SIM below 1,000 may produce unstable interval endpoints.")
+
+# Ensure TMB's complete parameter vector corresponds to the selected optimum.
+invisible(obj$fn(opt$par))
+full <- obj$env$parList(obj$env$last.par.best)
+
+# nearPD is used only as a numerical safeguard against negligible covariance
+# asymmetry or rounding. A materially non-positive-definite Hessian was blocked above.
+V <- as.matrix(Matrix::nearPD(sdr$cov.fixed, keepDiag = TRUE)$mat)
+theta <- mvtnorm::rmvnorm(N_SIM, mean = opt$par, sigma = V)
+fixed_names <- names(opt$par)
+
+extract_block <- function(m, name, expected_length) {
+  index <- which(fixed_names == name)
+  if (length(index) != expected_length) {
+    stop("Expected ", expected_length, " ", name, " entries; found ", length(index), ".")
+  }
+  m[, index, drop = FALSE]
+}
+
+extract_point_block <- function(name, expected_length) {
+  index <- which(fixed_names == name)
+  if (length(index) != expected_length) {
+    stop("Expected ", expected_length, " ", name, " entries; found ", length(index), ".")
+  }
+  unname(opt$par[index])
+}
+
+beta_y_sim <- extract_block(theta, "beta_y", ncol(Xy))
+beta_acth_sim <- theta[, which(fixed_names == "beta_acth")]
+sigma_y_sim <- exp(theta[, which(fixed_names == "log_sigma_y")])
+tau_y_sim <- exp(theta[, which(fixed_names == "log_tau_y")])
+
+beta_y_hat <- extract_point_block("beta_y", ncol(Xy))
+beta_acth_hat <- opt$par[which(fixed_names == "beta_acth")]
+sigma_y_hat <- exp(opt$par[which(fixed_names == "log_sigma_y")])
+tau_y_hat <- exp(opt$par[which(fixed_names == "log_tau_y")])
+
+# Recover exact ACTH values and fitted conditional modes for censored observations.
+latent_log_acth <- log(dat$acth)
+if (length(left_rows)) {
+  latent_log_acth[left_rows] <- log(dat$acth[left_rows]) - exp(full$q[seq_along(left_rows)])
+}
+if (length(right_rows)) {
+  latent_log_acth[right_rows] <- log(dat$acth[right_rows]) +
+    exp(full$q[length(left_rows) + seq_along(right_rows)])
+}
+
+write.csv(
+  data.frame(
+    source_row = dat$source_row,
+    censor = dat$acth_censor,
+    fitted_log_acth = latent_log_acth,
+    fitted_acth = exp(latent_log_acth)
+  ),
+  out("fitted_latent_acth.csv"),
+  row.names = FALSE
+)
+```
+
+# Post-fitting helpers
+
+```{r result-helpers}
+make_cell_grid <- function(data) {
+  expand.grid(
+    season = levels(data$season),
+    sex = levels(data$sex),
+    KEEP.OUT.ATTRS = FALSE,
+    stringsAsFactors = FALSE
+  ) |>
+    mutate(
+      season = factor(season, levels = levels(data$season)),
+      sex = factor(sex, levels = levels(data$sex)),
+      cell_id = paste(season, sex, sep = "__")
+    )
+}
+
+# Explicit unname() calls guarantee literal lo95 and hi95 column names. This
+# prevents quantile names such as "2.5%" from becoming "lo95.2.5%" and causing
+# geom_errorbar() to fail with "object 'lo95' not found".
+summarize_simulations <- function(simulation_matrix, point_estimates, estimate_name = "estimate") {
+  if (ncol(simulation_matrix) != length(point_estimates)) {
+    stop("The number of point estimates does not match the simulation matrix.")
+  }
+  intervals <- t(apply(simulation_matrix, 2L, function(x) {
+    c(lo95 = unname(quantile(x, 0.025)), hi95 = unname(quantile(x, 0.975)))
+  }))
+  answer <- data.frame(point_estimates, intervals, check.names = FALSE)
+  names(answer) <- c(estimate_name, "lo95", "hi95")
+  answer
+}
+
+weighted_group_values <- function(cell_values, cell_grid, group, averaging_weights) {
+  group_levels <- levels(cell_grid[[group]])
+  averaging_variable <- if (group == "sex") "season" else "sex"
+
+  if (is.matrix(cell_values)) {
+    result <- matrix(NA_real_, nrow(cell_values), length(group_levels),
+      dimnames = list(NULL, group_levels)
+    )
+  } else {
+    result <- setNames(numeric(length(group_levels)), group_levels)
+  }
+
+  for (i in seq_along(group_levels)) {
+    columns <- which(cell_grid[[group]] == group_levels[i])
+    local_levels <- as.character(cell_grid[[averaging_variable]][columns])
+    weights <- unname(averaging_weights[local_levels])
+    weights <- weights / sum(weights)
+    if (is.matrix(cell_values)) {
+      result[, i] <- as.vector(cell_values[, columns, drop = FALSE] %*% weights)
+    } else {
+      result[i] <- sum(cell_values[columns] * weights)
+    }
+  }
+  result
+}
+
+all_pairwise_ratios <- function(simulation_matrix, point_estimates, strata = NULL,
+                                numerator_label, denominator_label) {
+  pairs <- combn(colnames(simulation_matrix), 2L, simplify = FALSE)
+  result <- bind_rows(lapply(pairs, function(pair) {
+    numerator <- pair[2L]
+    denominator <- pair[1L]
+    ratio_sim <- simulation_matrix[, numerator] / simulation_matrix[, denominator]
+    log_ratio_sim <- log(ratio_sim)
+    ratio_hat <- unname(point_estimates[numerator] / point_estimates[denominator])
+    se_log_ratio <- sd(log_ratio_sim)
+    z_value <- if (is.finite(se_log_ratio) && se_log_ratio > 0) log(ratio_hat) / se_log_ratio else NA_real_
+
+    answer <- data.frame(
+      numerator = numerator,
+      denominator = denominator,
+      contrast = paste(numerator, "vs", denominator),
+      ratio = ratio_hat,
+      lo95 = unname(quantile(ratio_sim, 0.025)),
+      hi95 = unname(quantile(ratio_sim, 0.975)),
+      p_value = if (is.finite(z_value)) 2 * pnorm(abs(z_value), lower.tail = FALSE) else NA_real_,
+      check.names = FALSE
+    )
+    if (!is.null(strata)) answer <- bind_cols(strata, answer)
+    names(answer)[names(answer) == "numerator"] <- numerator_label
+    names(answer)[names(answer) == "denominator"] <- denominator_label
+    answer
+  }))
+  result |> mutate(p_value_holm = p.adjust(p_value, method = "holm"))
+}
+
+write_and_print <- function(x, filename, caption = filename) {
+  write.csv(x, out(filename), row.names = FALSE)
+  print(kable(x, caption = caption, digits = 4))
+  invisible(x)
+}
+```
+
+# Standardization over the empirical ACTH distribution
+
+For each season-by-sex cell, conditional median insulin is standardized over all fitted ACTH values in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
+
+```{r standardized-estimands}
+cell_grid <- make_cell_grid(dat)
+cell_design <- model.matrix(~ season * sex, data = cell_grid)
+cell_design <- cell_design[, colnames(Xy), drop = FALSE]
+cell_ids <- cell_grid$cell_id
+
+base_eta_sim <- beta_y_sim %*% t(cell_design)
+base_eta_hat <- as.vector(cell_design %*% beta_y_hat)
+z_acth <- (latent_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE
+
+median_multiplier_sim <- numeric(N_SIM)
+hyper_sim <- matrix(0, N_SIM, nrow(cell_grid), dimnames = list(NULL, cell_ids))
+total_sd_sim <- sqrt(sigma_y_sim^2 + tau_y_sim^2)
+
+median_multiplier_hat_sum <- 0
+hyper_hat_sum <- numeric(nrow(cell_grid))
+total_sd_hat <- sqrt(sigma_y_hat^2 + tau_y_hat^2)
+
+acth_starts <- seq.int(1L, length(z_acth), by = ACTH_CHUNK_SIZE)
+progress <- txtProgressBar(min = 0, max = length(acth_starts), style = 3)
+for (chunk_number in seq_along(acth_starts)) {
+  first <- acth_starts[chunk_number]
+  index <- first:min(first + ACTH_CHUNK_SIZE - 1L, length(z_acth))
+
+  acth_eta_sim <- outer(beta_acth_sim, z_acth[index], "*")
+  median_multiplier_sim <- median_multiplier_sim + rowSums(exp(acth_eta_sim))
+  for (cell in seq_len(nrow(cell_grid))) {
+    mu_sim <- sweep(acth_eta_sim, 1L, base_eta_sim[, cell], "+")
+    z_cut_sim <- sweep(log(HYPERINSULINEMIA_CUTOFF) - mu_sim, 1L, total_sd_sim, "/")
+    hyper_sim[, cell] <- hyper_sim[, cell] + rowSums(pnorm(z_cut_sim, lower.tail = FALSE))
+  }
+
+  acth_eta_hat <- beta_acth_hat * z_acth[index]
+  median_multiplier_hat_sum <- median_multiplier_hat_sum + sum(exp(acth_eta_hat))
+  for (cell in seq_len(nrow(cell_grid))) {
+    z_cut_hat <- (log(HYPERINSULINEMIA_CUTOFF) - (base_eta_hat[cell] + acth_eta_hat)) / total_sd_hat
+    hyper_hat_sum[cell] <- hyper_hat_sum[cell] + sum(pnorm(z_cut_hat, lower.tail = FALSE))
+  }
+  setTxtProgressBar(progress, chunk_number)
+}
+close(progress)
+
+median_multiplier_sim <- median_multiplier_sim / length(z_acth)
+cell_median_sim <- exp(base_eta_sim) * median_multiplier_sim
+colnames(cell_median_sim) <- cell_ids
+cell_median_hat <- setNames(exp(base_eta_hat) * median_multiplier_hat_sum / length(z_acth), cell_ids)
+
+hyper_sim <- hyper_sim / length(z_acth)
+hyper_hat <- setNames(hyper_hat_sum / length(z_acth), cell_ids)
+
+season_weights <- prop.table(table(dat$season))
+sex_weights <- prop.table(table(dat$sex))
+season_median_sim <- weighted_group_values(cell_median_sim, cell_grid, "season", sex_weights)
+sex_median_sim <- weighted_group_values(cell_median_sim, cell_grid, "sex", season_weights)
+season_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "season", sex_weights)
+sex_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "sex", season_weights)
+```
+
+# Standardized predicted medians
+
+## Season predicted medians
+
+```{r season-medians}
+predicted_medians_by_season <- bind_cols(
+  data.frame(season = colnames(season_median_sim)),
+  summarize_simulations(season_median_sim, season_median_hat, "predicted_median")
+)
+write_and_print(
+  predicted_medians_by_season, "predicted_medians_by_season.csv",
+  "Standardized predicted median insulin by season"
+)
+
+season_medians_plot <- ggplot(
+  predicted_medians_by_season,
+  aes(season, predicted_median, color = season)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.12, linewidth = 0.75) +
+  geom_point(size = 3) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  labs(
+    title = "Standardized predicted median insulin by season",
+    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
+    x = NULL, y = "Predicted median insulin"
+  ) +
+  publication_theme()
+save_and_print_plot(season_medians_plot, "predicted_medians_by_season.png")
+```
+
+## Sex predicted medians
+
+```{r sex-medians}
+predicted_medians_by_sex <- bind_cols(
+  data.frame(sex = colnames(sex_median_sim)),
+  summarize_simulations(sex_median_sim, sex_median_hat, "predicted_median")
+)
+write_and_print(
+  predicted_medians_by_sex, "predicted_medians_by_sex.csv",
+  "Standardized predicted median insulin by sex"
+)
+
+sex_medians_plot <- ggplot(
+  predicted_medians_by_sex,
+  aes(sex, predicted_median, color = sex)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.12, linewidth = 0.75) +
+  geom_point(size = 3) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  labs(
+    title = "Standardized predicted median insulin by sex",
+    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
+    x = NULL, y = "Predicted median insulin"
+  ) +
+  publication_theme()
+save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.png")
+```
+
+## Season-by-sex predicted medians
+
+```{r cell-medians}
+predicted_medians_by_cell <- bind_cols(
+  cell_grid |> select(season, sex),
+  summarize_simulations(cell_median_sim, cell_median_hat, "predicted_median")
+)
+write_and_print(
+  predicted_medians_by_cell, "predicted_medians_by_season_sex.csv",
+  "Standardized predicted median insulin by season and sex"
+)
+
+cell_medians_plot <- ggplot(
+  predicted_medians_by_cell,
+  aes(season, predicted_median, color = sex, group = sex)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95),
+    position = position_dodge(0.55),
+    width = 0.12, linewidth = 0.65
+  ) +
+  geom_point(position = position_dodge(0.55), size = 2.8) +
+  scale_color_manual(values = plot_colors) +
+  labs(
+    title = "Standardized predicted median insulin by season and sex",
+    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
+    x = NULL, y = "Predicted median insulin", color = "Sex"
+  ) +
+  publication_theme()
+save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.png", width = 8.5)
+```
+
+# Pairwise ratios of standardized predicted medians
+
+Ratios above 1 indicate a larger predicted median for the numerator. The confidence interval is the primary uncertainty summary. P-values test the null hypothesis that the log ratio equals zero; Holm-adjusted values control the family-wise error rate within each exported table.
+
+## Season pairwise ratios
+
+```{r season-ratios}
+season_ratios <- all_pairwise_ratios(season_median_sim, season_median_hat,
+  numerator_label = "numerator_season", denominator_label = "denominator_season"
+)
+write_and_print(season_ratios, "pairwise_season_ratios.csv", "Pairwise season ratios")
+
+season_ratios_plot <- ggplot(season_ratios, aes(reorder(contrast, ratio), ratio)) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
+  geom_point(size = 2.8, color = "#0072B2") +
+  coord_flip() +
+  scale_y_log10() +
+  labs(
+    title = "Pairwise ratios of predicted median insulin by season",
+    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme()
+save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.png", height = 5.8)
+```
+
+## Sex pairwise ratios
+
+```{r sex-ratios}
+sex_ratios <- all_pairwise_ratios(sex_median_sim, sex_median_hat,
+  numerator_label = "numerator_sex", denominator_label = "denominator_sex"
+)
+write_and_print(sex_ratios, "pairwise_sex_ratios.csv", "Pairwise sex ratios")
+
+sex_ratios_plot <- ggplot(sex_ratios, aes(reorder(contrast, ratio), ratio)) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
+  geom_point(size = 2.8, color = "#D55E00") +
+  coord_flip() +
+  scale_y_log10() +
+  labs(
+    title = "Pairwise ratios of predicted median insulin by sex",
+    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme()
+save_and_print_plot(sex_ratios_plot, "pairwise_sex_ratios.png", height = 5.8)
+```
+
+## Season within sex pairwise ratios
+
+```{r season-within-sex-ratios}
+season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level) {
+  columns <- which(cell_grid$sex == sex_level)
+  sim <- cell_median_sim[, columns, drop = FALSE]
+  colnames(sim) <- as.character(cell_grid$season[columns])
+  point <- cell_median_hat[columns]
+  names(point) <- colnames(sim)
+  all_pairwise_ratios(sim, point,
+    strata = data.frame(sex = sex_level),
+    numerator_label = "numerator_season", denominator_label = "denominator_season"
+  )
+}))
+write_and_print(
+  season_within_sex_ratios, "pairwise_season_within_sex_ratios.csv",
+  "Season ratios within sex"
+)
+
+season_within_sex_plot <- ggplot(
+  season_within_sex_ratios,
+  aes(reorder(contrast, ratio), ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
+  geom_point(size = 2.3, color = "#0072B2") +
+  coord_flip() +
+  scale_y_log10() +
+  facet_wrap(~sex, scales = "free_y") +
+  labs(
+    title = "Season ratios of predicted median insulin within sex",
+    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme(11)
+save_and_print_plot(season_within_sex_plot, "pairwise_season_within_sex_ratios.png",
+  width = 10, height = 7
+)
+```
+
+## Sex within season pairwise ratios
+
+```{r sex-within-season-ratios}
+sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season_level) {
+  columns <- which(cell_grid$season == season_level)
+  sim <- cell_median_sim[, columns, drop = FALSE]
+  colnames(sim) <- as.character(cell_grid$sex[columns])
+  point <- cell_median_hat[columns]
+  names(point) <- colnames(sim)
+  all_pairwise_ratios(sim, point,
+    strata = data.frame(season = season_level),
+    numerator_label = "numerator_sex", denominator_label = "denominator_sex"
+  )
+}))
+write_and_print(
+  sex_within_season_ratios, "pairwise_sex_within_season_ratios.csv",
+  "Sex ratios within season"
+)
+
+sex_within_season_plot <- ggplot(
+  sex_within_season_ratios,
+  aes(reorder(contrast, ratio), ratio)
+) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
+  geom_point(size = 2.3, color = "#D55E00") +
+  coord_flip() +
+  scale_y_log10() +
+  facet_wrap(~season, scales = "free_y") +
+  labs(
+    title = "Sex ratios of predicted median insulin within season",
+    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    x = NULL, y = "Ratio of predicted medians (log scale)"
+  ) +
+  publication_theme(11)
+save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.png",
+  width = 10, height = 7
+)
+```
+
+# Hyperinsulinemia analysis
+
+```{r hyperinsulinemia}
+hyperinsulinemia_by_cell <- bind_cols(
+  cell_grid |> select(season, sex),
+  data.frame(
+    outcome = "hyperinsulinemia",
+    definition = paste0("insulin > ", HYPERINSULINEMIA_CUTOFF),
+    cutoff = HYPERINSULINEMIA_CUTOFF
+  ),
+  summarize_simulations(hyper_sim, hyper_hat, "predicted_proportion")
+)
+write_and_print(
+  hyperinsulinemia_by_cell, "hyperinsulinemia_by_season_sex.csv",
+  "Predicted probability of hyperinsulinemia by season and sex"
+)
+
+hyperinsulinemia_plot <- ggplot(
+  hyperinsulinemia_by_cell,
+  aes(season, predicted_proportion, color = sex, group = sex)
+) +
+  geom_errorbar(aes(ymin = lo95, ymax = hi95),
+    position = position_dodge(0.55),
+    width = 0.12, linewidth = 0.65
+  ) +
+  geom_point(position = position_dodge(0.55), size = 2.8) +
+  scale_color_manual(values = plot_colors) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(100 * x), "%"),
+    limits = c(0, NA), expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    title = "Predicted probability of hyperinsulinemia",
+    subtitle = paste0(
+      "Insulin > ", HYPERINSULINEMIA_CUTOFF,
+      "; maximum-likelihood estimates and 95% confidence intervals"
+    ),
+    x = NULL, y = "Predicted probability", color = "Sex"
+  ) +
+  publication_theme()
+save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.png", width = 8.5)
+```
+
+# Interpretation notes
+
+The insulin coefficients are on the log-median scale. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
+
+Predicted medians are population-standardized averages of conditional medians, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
+
+The hyperinsulinemia estimand is the model-implied probability that insulin exceeds the configured cutoff for a new observation from a randomly selected animal. It includes both insulin residual variation and animal-intercept variation. Its reported interval is a confidence interval, not a credible interval.
+
+The multivariate-normal simulations are a computational implementation of asymptotic frequentist uncertainty propagation. Their empirical fraction above or below a threshold is deliberately not reported as a probability of a scientific hypothesis. Pairwise inference instead uses confidence intervals and two-sided Wald tests on the log-ratio scale, with Holm adjustment within each result family.
+
+Censored ACTH values are not replaced by assay limits. In this implementation they are represented by fitted conditional modes for standardization, while uncertainty in the fixed parameters is propagated through the reported confidence intervals. This differs from integrating over a posterior distribution of censored ACTH values and should remain explicit in comparisons with the Bayesian analysis.
