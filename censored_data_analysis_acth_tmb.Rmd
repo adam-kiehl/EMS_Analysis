@@ -128,6 +128,7 @@ i <- parse_assay(raw[["INSULIN"]], "INSULIN")
 a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
 dat <- tibble(
   source_row = seq_len(nrow(raw)), insulin = i$value, insulin_censor = i$censor,
+  insulin_reported = i$original,
   acth = a$value, acth_censor = a$censor, acth_reported = a$original,
   season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
   sex = factor(trimws(raw[["Patient Sex"]]), levels = c("Castrate", "Male", "Female", "Spayed")),
@@ -251,17 +252,33 @@ if (needs_compile) {
   ld <- getLoadedDLLs()
   if ("joint_censored_insulin_acth_tmb" %in% names(ld)) dyn.unload(ld[["joint_censored_insulin_acth_tmb"]][["path"]])
   unlink(c("joint_censored_insulin_acth_tmb.o", dll), force = TRUE)
-  # TMB compilation writes to both the ordinary output and message/stderr
-  # streams. Nesting capture.output() silences both while compile errors remain fatal.
-  invisible(capture.output(
-    suppressWarnings(suppressMessages(
-      capture.output(
-        TMB::compile("joint_censored_insulin_acth_tmb.cpp", flags = "-O2"),
-        type = "message"
-      )
-    )),
-    type = "output"
-  ))
+  # Compile in a separate R process so the child compiler's stdout and stderr
+  # can be redirected at the operating-system level. R-level capture.output(),
+  # sink(), suppressMessages(), and TMB trace settings cannot capture this stream.
+  compile_log <- tempfile("tmb_compile_", fileext = ".log")
+  compile_expression <- paste0(
+    "TMB::compile(",
+    deparse("joint_censored_insulin_acth_tmb.cpp"),
+    ", flags = ", deparse("-O2"), ")"
+  )
+  compile_status <- system2(
+    file.path(R.home("bin"), "Rscript"),
+    args = c("--vanilla", "-e", shQuote(compile_expression)),
+    stdout = compile_log,
+    stderr = compile_log
+  )
+  if (!identical(compile_status, 0L)) {
+    compile_output <- readLines(compile_log, warn = FALSE)
+    unlink(compile_log)
+    stop(
+      "TMB compilation failed. Compiler output:
+",
+      paste(compile_output, collapse = "
+"),
+      call. = FALSE
+    )
+  }
+  unlink(compile_log)
 }
 if (!("joint_censored_insulin_acth_tmb" %in% names(getLoadedDLLs()))) invisible(dyn.load(dll))
 invisible(capture.output(
@@ -930,6 +947,14 @@ save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.p
 # Hyperinsulinemia analysis
 
 ```{r hyperinsulinemia}
+# Observed hyperinsulinemia includes any right-censored insulin result (">"),
+# regardless of its reported numeric limit, or any parsed numeric result >40.
+observed_hyperinsulinemia_rate <- mean(
+  grepl(">", dat$insulin_reported, fixed = TRUE) |
+    dat$insulin > HYPERINSULINEMIA_CUTOFF,
+  na.rm = TRUE
+)
+
 hyperinsulinemia_by_cell <- bind_cols(
   cell_grid |> select(season, sex),
   data.frame(
@@ -956,6 +981,10 @@ hyperinsulinemia_plot <- ggplot(
   hyperinsulinemia_by_cell,
   aes(season, predicted_proportion, color = sex, group = sex)
 ) +
+  geom_hline(
+    yintercept = observed_hyperinsulinemia_rate,
+    linetype = "dashed", color = "grey35", linewidth = 0.7
+  ) +
   geom_errorbar(aes(ymin = lo95, ymax = hi95),
     position = position_dodge(0.55),
     width = 0.12, linewidth = 0.65
