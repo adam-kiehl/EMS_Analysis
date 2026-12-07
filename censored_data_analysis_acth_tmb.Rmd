@@ -22,7 +22,7 @@ The principal estimands intentionally match the original analysis:
 
 Predicted medians remain the primary insulin summary because the outcome model is lognormal. For a conditional lognormal distribution, `exp(mu)` is the median; the arithmetic mean is a different, more upper-tail-sensitive estimand. In this frequentist analysis, point estimates are plug-in maximum-likelihood estimates. Uncertainty intervals are 95% asymptotic confidence intervals obtained by simulating fixed parameters from their joint multivariate-normal approximation and transforming each simulation through the complete estimand.
 
-Pairwise tables report ratios, 95% confidence intervals, two-sided Wald p-values on the log-ratio scale, and Holm-adjusted p-values. They do not report the proportion of simulated values above 1 because that quantity is neither a posterior probability nor a conventional frequentist p-value. Hyperinsulinemia remains a valid model-implied predicted probability; only its uncertainty interpretation changes from a credible interval to a confidence interval.
+Pairwise tables report ratios and 95% confidence intervals. They do not report the proportion of simulated values above 1 because that quantity is neither a posterior probability nor a conventional frequentist p-value. Hyperinsulinemia remains a valid model-implied predicted probability; only its uncertainty interpretation changes from a credible interval to a confidence interval.
 
 Censored ACTH observations are represented by their fitted conditional modes during standardization. The implications of conditioning on these fitted values, rather than integrating over their full posterior distribution as in the Bayesian analysis, should be considered when comparing the two analyses.
 
@@ -197,7 +197,7 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 
 # Design matrices and TMB model
 
-```{r model}
+```{r model, results="hide", message=FALSE, warning=FALSE}
 Xy <- model.matrix(~ season * sex, dat)
 Xx <- model.matrix(~ season + sex, dat)
 left_rows <- which(dat$acth_censor == "left")
@@ -251,10 +251,28 @@ if (needs_compile) {
   ld <- getLoadedDLLs()
   if ("joint_censored_insulin_acth_tmb" %in% names(ld)) dyn.unload(ld[["joint_censored_insulin_acth_tmb"]][["path"]])
   unlink(c("joint_censored_insulin_acth_tmb.o", dll), force = TRUE)
-  TMB::compile("joint_censored_insulin_acth_tmb.cpp", flags = "-O2")
+  # TMB compilation writes to both the ordinary output and message/stderr
+  # streams. Nesting capture.output() silences both while compile errors remain fatal.
+  invisible(capture.output(
+    suppressWarnings(suppressMessages(
+      capture.output(
+        TMB::compile("joint_censored_insulin_acth_tmb.cpp", flags = "-O2"),
+        type = "message"
+      )
+    )),
+    type = "output"
+  ))
 }
-if (!("joint_censored_insulin_acth_tmb" %in% names(getLoadedDLLs()))) dyn.load(dll)
-TMB::openmp(OPENMP_THREADS, DLL = "joint_censored_insulin_acth_tmb")
+if (!("joint_censored_insulin_acth_tmb" %in% names(getLoadedDLLs()))) invisible(dyn.load(dll))
+invisible(capture.output(
+  suppressWarnings(suppressMessages(
+    capture.output(
+      TMB::openmp(OPENMP_THREADS, DLL = "joint_censored_insulin_acth_tmb"),
+      type = "message"
+    )
+  )),
+  type = "output"
+))
 ```
 
 # Fit and validate the model
@@ -422,9 +440,22 @@ The point estimates below are calculated from the maximum-likelihood estimate it
 ```{r confidence-simulation}
 if (N_SIM < 1000L) warning("N_SIM below 1,000 may produce unstable interval endpoints.")
 
-# Ensure TMB's complete parameter vector corresponds to the selected optimum.
-invisible(obj$fn(opt$par))
-full <- obj$env$parList(obj$env$last.par.best)
+# sdreport() above evaluates the selected optimum and updates the complete TMB
+# parameter vector, including the conditional modes of all random parameters.
+# Recover that vector directly; re-evaluating obj$fn() here can cause TMB to
+# attempt an incompatible fixed/random parameter replacement.
+full_parameter_vector <- obj$env$last.par.best
+expected_full_length <- length(unlist(P, use.names = FALSE))
+if (length(full_parameter_vector) != expected_full_length) {
+  stop(
+    "TMB complete parameter vector has length ", length(full_parameter_vector),
+    "; expected ", expected_full_length, "."
+  )
+}
+full <- obj$env$parList(full_parameter_vector)
+if (length(full$q) != length(crows)) {
+  stop("Recovered ", length(full$q), " latent ACTH values; expected ", length(crows), ".")
+}
 
 # nearPD is used only as a numerical safeguard against negligible covariance
 # asymmetry or rounding. A materially non-positive-definite Hessian was blocked above.
@@ -507,8 +538,9 @@ summarize_simulations <- function(simulation_matrix, point_estimates, estimate_n
   intervals <- t(apply(simulation_matrix, 2L, function(x) {
     c(lo95 = unname(quantile(x, 0.025)), hi95 = unname(quantile(x, 0.975)))
   }))
-  answer <- data.frame(point_estimates, intervals, check.names = FALSE)
+  answer <- data.frame(as.numeric(point_estimates), intervals, check.names = FALSE)
   names(answer) <- c(estimate_name, "lo95", "hi95")
+  row.names(answer) <- NULL
   answer
 }
 
@@ -572,6 +604,17 @@ write_and_print <- function(x, filename, caption = filename) {
   write.csv(x, out(filename), row.names = FALSE)
   print(kable(x, caption = caption, digits = 4))
   invisible(x)
+}
+
+format_ratio_table <- function(x, stratum = NULL) {
+  keep <- c(stratum, "contrast", "ratio", "lo95", "hi95")
+  answer <- x |> select(all_of(keep))
+  names(answer) <- c(
+    if (!is.null(stratum)) tools::toTitleCase(stratum),
+    "Contrast", "Ratio of predicted medians", "Lower 95% CI", "Upper 95% CI"
+  )
+  row.names(answer) <- NULL
+  answer
 }
 ```
 
@@ -646,8 +689,15 @@ predicted_medians_by_season <- bind_cols(
   data.frame(season = colnames(season_median_sim)),
   summarize_simulations(season_median_sim, season_median_hat, "predicted_median")
 )
+predicted_medians_by_season_table <- predicted_medians_by_season |>
+  rename(
+    Season = season,
+    `Predicted median insulin` = predicted_median,
+    `Lower 95% CI` = lo95,
+    `Upper 95% CI` = hi95
+  )
 write_and_print(
-  predicted_medians_by_season, "predicted_medians_by_season.csv",
+  predicted_medians_by_season_table, "predicted_medians_by_season.csv",
   "Standardized predicted median insulin by season"
 )
 
@@ -674,8 +724,15 @@ predicted_medians_by_sex <- bind_cols(
   data.frame(sex = colnames(sex_median_sim)),
   summarize_simulations(sex_median_sim, sex_median_hat, "predicted_median")
 )
+predicted_medians_by_sex_table <- predicted_medians_by_sex |>
+  rename(
+    Sex = sex,
+    `Predicted median insulin` = predicted_median,
+    `Lower 95% CI` = lo95,
+    `Upper 95% CI` = hi95
+  )
 write_and_print(
-  predicted_medians_by_sex, "predicted_medians_by_sex.csv",
+  predicted_medians_by_sex_table, "predicted_medians_by_sex.csv",
   "Standardized predicted median insulin by sex"
 )
 
@@ -702,8 +759,16 @@ predicted_medians_by_cell <- bind_cols(
   cell_grid |> select(season, sex),
   summarize_simulations(cell_median_sim, cell_median_hat, "predicted_median")
 )
+predicted_medians_by_cell_table <- predicted_medians_by_cell |>
+  rename(
+    Season = season,
+    Sex = sex,
+    `Predicted median insulin` = predicted_median,
+    `Lower 95% CI` = lo95,
+    `Upper 95% CI` = hi95
+  )
 write_and_print(
-  predicted_medians_by_cell, "predicted_medians_by_season_sex.csv",
+  predicted_medians_by_cell_table, "predicted_medians_by_season_sex.csv",
   "Standardized predicted median insulin by season and sex"
 )
 
@@ -728,7 +793,7 @@ save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.png", wi
 
 # Pairwise ratios of standardized predicted medians
 
-Ratios above 1 indicate a larger predicted median for the numerator. The confidence interval is the primary uncertainty summary. P-values test the null hypothesis that the log ratio equals zero; Holm-adjusted values control the family-wise error rate within each exported table.
+Ratios above 1 indicate a larger predicted median for the first category named in the contrast. The confidence interval is the primary uncertainty summary.
 
 ## Season pairwise ratios
 
@@ -736,7 +801,10 @@ Ratios above 1 indicate a larger predicted median for the numerator. The confide
 season_ratios <- all_pairwise_ratios(season_median_sim, season_median_hat,
   numerator_label = "numerator_season", denominator_label = "denominator_season"
 )
-write_and_print(season_ratios, "pairwise_season_ratios.csv", "Pairwise season ratios")
+write_and_print(
+  format_ratio_table(season_ratios),
+  "pairwise_season_ratios.csv", "Pairwise season ratios"
+)
 
 season_ratios_plot <- ggplot(season_ratios, aes(reorder(contrast, ratio), ratio)) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
@@ -746,7 +814,7 @@ season_ratios_plot <- ggplot(season_ratios, aes(reorder(contrast, ratio), ratio)
   scale_y_log10() +
   labs(
     title = "Pairwise ratios of predicted median insulin by season",
-    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
@@ -759,7 +827,10 @@ save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.png", height = 5
 sex_ratios <- all_pairwise_ratios(sex_median_sim, sex_median_hat,
   numerator_label = "numerator_sex", denominator_label = "denominator_sex"
 )
-write_and_print(sex_ratios, "pairwise_sex_ratios.csv", "Pairwise sex ratios")
+write_and_print(
+  format_ratio_table(sex_ratios),
+  "pairwise_sex_ratios.csv", "Pairwise sex ratios"
+)
 
 sex_ratios_plot <- ggplot(sex_ratios, aes(reorder(contrast, ratio), ratio)) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
@@ -769,7 +840,7 @@ sex_ratios_plot <- ggplot(sex_ratios, aes(reorder(contrast, ratio), ratio)) +
   scale_y_log10() +
   labs(
     title = "Pairwise ratios of predicted median insulin by sex",
-    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
@@ -791,8 +862,8 @@ season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level
   )
 }))
 write_and_print(
-  season_within_sex_ratios, "pairwise_season_within_sex_ratios.csv",
-  "Season ratios within sex"
+  format_ratio_table(season_within_sex_ratios, "sex"),
+  "pairwise_season_within_sex_ratios.csv", "Season ratios within sex"
 )
 
 season_within_sex_plot <- ggplot(
@@ -807,7 +878,7 @@ season_within_sex_plot <- ggplot(
   facet_wrap(~sex, scales = "free_y") +
   labs(
     title = "Season ratios of predicted median insulin within sex",
-    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
@@ -831,8 +902,8 @@ sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season
   )
 }))
 write_and_print(
-  sex_within_season_ratios, "pairwise_sex_within_season_ratios.csv",
-  "Sex ratios within season"
+  format_ratio_table(sex_within_season_ratios, "season"),
+  "pairwise_sex_within_season_ratios.csv", "Sex ratios within season"
 )
 
 sex_within_season_plot <- ggplot(
@@ -847,7 +918,7 @@ sex_within_season_plot <- ggplot(
   facet_wrap(~season, scales = "free_y") +
   labs(
     title = "Sex ratios of predicted median insulin within season",
-    subtitle = "Ratios above 1 favor the numerator; 95% confidence intervals",
+    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
@@ -868,8 +939,16 @@ hyperinsulinemia_by_cell <- bind_cols(
   ),
   summarize_simulations(hyper_sim, hyper_hat, "predicted_proportion")
 )
+hyperinsulinemia_by_cell_table <- hyperinsulinemia_by_cell |>
+  transmute(
+    Season = season,
+    Sex = sex,
+    `Predicted hyperinsulinemia (%)` = 100 * predicted_proportion,
+    `Lower 95% CI (%)` = 100 * lo95,
+    `Upper 95% CI (%)` = 100 * hi95
+  )
 write_and_print(
-  hyperinsulinemia_by_cell, "hyperinsulinemia_by_season_sex.csv",
+  hyperinsulinemia_by_cell_table, "hyperinsulinemia_by_season_sex.csv",
   "Predicted probability of hyperinsulinemia by season and sex"
 )
 
@@ -907,6 +986,6 @@ Predicted medians are population-standardized averages of conditional medians, n
 
 The hyperinsulinemia estimand is the model-implied probability that insulin exceeds the configured cutoff for a new observation from a randomly selected animal. It includes both insulin residual variation and animal-intercept variation. Its reported interval is a confidence interval, not a credible interval.
 
-The multivariate-normal simulations are a computational implementation of asymptotic frequentist uncertainty propagation. Their empirical fraction above or below a threshold is deliberately not reported as a probability of a scientific hypothesis. Pairwise inference instead uses confidence intervals and two-sided Wald tests on the log-ratio scale, with Holm adjustment within each result family.
+The multivariate-normal simulations are a computational implementation of asymptotic frequentist uncertainty propagation. Their empirical fraction above or below a threshold is deliberately not reported as a probability of a scientific hypothesis. Pairwise inference is summarized using ratios and 95% confidence intervals.
 
 Censored ACTH values are not replaced by assay limits. In this implementation they are represented by fitted conditional modes for standardization, while uncertainty in the fixed parameters is propagated through the reported confidence intervals. This differs from integrating over a posterior distribution of censored ACTH values and should remain explicit in comparisons with the Bayesian analysis.
