@@ -106,6 +106,13 @@ save_and_print_plot <- function(plot, filename, width = 8, height = 5.5) {
   print(plot)
   invisible(plot)
 }
+
+knitr::opts_chunk$set(
+  echo = FALSE,     # Hide the R code
+  results = "markup",
+  message = FALSE,  # Hide package/startup messages
+  warning = FALSE   # Hide warnings
+)
 ```
 
 # Import and prepare data
