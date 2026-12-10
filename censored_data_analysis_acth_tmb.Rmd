@@ -80,8 +80,8 @@ knitr::opts_knit$set(root.dir = OUTPUT_DIR)
 plot_colors <- c(
   "Spring" = "#009E73", "Summer" = "#E69F00",
   "Fall" = "#D55E00", "Winter" = "#0072B2",
-  "Castrate" = "#0072B2", "Male" = "#E69F00",
-  "Female" = "#009E73", "Spayed" = "#CC79A7"
+  "Castrated males" = "#0072B2", "Intact females" = "#009E73",
+  "Intact males" = "#E69F00", "Spayed females" = "#CC79A7"
 )
 
 publication_theme <- function(base_size = 12) {
@@ -144,7 +144,16 @@ dat <- tibble(
   insulin_reported = i$original,
   acth = a$value, acth_censor = a$censor, acth_reported = a$original,
   season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
-  sex = factor(trimws(raw[["Patient Sex"]]), levels = c("Castrate", "Male", "Female", "Spayed")),
+  sex = factor(
+    dplyr::recode(
+      trimws(raw[["Patient Sex"]]),
+      "Castrate" = "Castrated males",
+      "Female" = "Intact females",
+      "Male" = "Intact males",
+      "Spayed" = "Spayed females"
+    ),
+    levels = c("Castrated males", "Intact females", "Intact males", "Spayed females")
+  ),
   age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
   animal_id = factor(trimws(as.character(raw$AnimalID)))
 ) |>
@@ -197,9 +206,9 @@ make_censoring_table <- function(data, censor_variable) {
     )) |>
     select(sex, season, formatted) |>
     pivot_wider(names_from = season, values_from = formatted, values_fill = "0/0 (0.0%)") |>
-    arrange(sex == "All", sex) |>
+    arrange(sex == "All", match(sex, c("Castrated males", "Intact females", "Intact males", "Spayed females"))) |>
     rename(Sex = sex) |>
-    relocate(any_of("All"), .after = last_col())
+    select(Sex, any_of(c("Spring", "Summer", "Fall", "Winter", "All")))
 }
 
 insulin_censoring_table <- make_censoring_table(dat, "insulin_censor")
@@ -1014,7 +1023,9 @@ hyperinsulinemia_plot <- ggplot(
     title = "Predicted probability of hyperinsulinemia",
     subtitle = paste0(
       "Insulin > ", HYPERINSULINEMIA_CUTOFF,
-      "; maximum-likelihood estimates and 95% confidence intervals"
+      "; maximum-likelihood estimates and 95% confidence intervals; ",
+      "dashed line = observed hyperinsulinemia rate (",
+      sprintf("%.1f%%", 100 * observed_hyperinsulinemia_rate), ")"
     ),
     x = NULL, y = "Predicted probability", color = "Sex"
   ) +
