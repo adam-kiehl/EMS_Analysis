@@ -3,6 +3,9 @@ title: "Frequentist mixed-effects analysis of censored insulin and ACTH using TM
 author: "Adam Kiehl"
 date: "`r format(Sys.Date(), '%Y-%m-%d')`"
 output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
   html_document:
     toc: true
     toc_depth: 3
@@ -108,10 +111,10 @@ save_and_print_plot <- function(plot, filename, width = 8, height = 5.5) {
 }
 
 knitr::opts_chunk$set(
-  echo = FALSE,     # Hide the R code
+  echo = FALSE, # Hide the R code
   results = "markup",
-  message = FALSE,  # Hide package/startup messages
-  warning = FALSE   # Hide warnings
+  message = FALSE, # Hide package/startup messages
+  warning = FALSE # Hide warnings
 )
 ```
 
@@ -635,11 +638,12 @@ write_and_print <- function(x, filename, caption = filename) {
 }
 
 format_ratio_table <- function(x, stratum = NULL) {
-  keep <- c(stratum, "contrast", "ratio", "lo95", "hi95")
+  keep <- c(stratum, "contrast", "ratio", "lo95", "hi95", "p_value", "p_value_holm")
   answer <- x |> select(all_of(keep))
   names(answer) <- c(
     if (!is.null(stratum)) tools::toTitleCase(stratum),
-    "Contrast", "Ratio of predicted medians", "Lower 95% CI", "Upper 95% CI"
+    "Contrast", "Ratio of predicted medians", "Lower 95% CI", "Upper 95% CI",
+    "Raw p-value", "Holm-adjusted p-value"
   )
   row.names(answer) <- NULL
   answer
