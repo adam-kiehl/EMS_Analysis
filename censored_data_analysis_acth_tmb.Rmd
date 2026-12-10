@@ -48,7 +48,7 @@ if (!exists("OPENMP_THREADS")) {
   if (is.na(detected_cores)) detected_cores <- 1L
   OPENMP_THREADS <- max(1L, as.integer(detected_cores) - 1L)
 }
-if (!exists("REFIT_MODEL")) REFIT_MODEL <- FALSE
+if (!exists("REFIT_MODEL")) REFIT_MODEL <- TRUE
 if (!exists("N_SIM")) N_SIM <- 4000L
 if (!exists("OPT_ITER_MAX")) OPT_ITER_MAX <- 1500L
 if (!exists("OPT_EVAL_MAX")) OPT_EVAL_MAX <- 2500L
