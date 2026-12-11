@@ -746,7 +746,7 @@ season_medians_plot <- ggplot(
     x = NULL, y = "Predicted median insulin"
   ) +
   publication_theme()
-save_and_print_plot(season_medians_plot, "predicted_medians_by_season.png")
+save_and_print_plot(season_medians_plot, "predicted_medians_by_season.tiff")
 ```
 
 ## Sex predicted medians
@@ -781,7 +781,7 @@ sex_medians_plot <- ggplot(
     x = NULL, y = "Predicted median insulin"
   ) +
   publication_theme()
-save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.png")
+save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.tiff")
 ```
 
 ## Season-by-sex predicted medians
@@ -820,7 +820,7 @@ cell_medians_plot <- ggplot(
     x = NULL, y = "Predicted median insulin", color = "Sex"
   ) +
   publication_theme()
-save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.png", width = 8.5)
+save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.tiff", width = 8.5)
 ```
 
 # Pairwise ratios of standardized predicted medians
@@ -850,7 +850,7 @@ season_ratios_plot <- ggplot(season_ratios, aes(reorder(contrast, ratio), ratio)
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
-save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.png", height = 5.8)
+save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.tiff", height = 5.8)
 ```
 
 ## Sex pairwise ratios
@@ -876,7 +876,7 @@ sex_ratios_plot <- ggplot(sex_ratios, aes(reorder(contrast, ratio), ratio)) +
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
-save_and_print_plot(sex_ratios_plot, "pairwise_sex_ratios.png", height = 5.8)
+save_and_print_plot(sex_ratios_plot, "pairwise_sex_ratios.tiff", height = 5.8)
 ```
 
 ## Season within sex pairwise ratios
@@ -914,7 +914,7 @@ season_within_sex_plot <- ggplot(
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
-save_and_print_plot(season_within_sex_plot, "pairwise_season_within_sex_ratios.png",
+save_and_print_plot(season_within_sex_plot, "pairwise_season_within_sex_ratios.tiff",
   width = 10, height = 7
 )
 ```
@@ -954,7 +954,7 @@ sex_within_season_plot <- ggplot(
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
-save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.png",
+save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.tiff",
   width = 10, height = 7
 )
 ```
@@ -1021,7 +1021,7 @@ hyperinsulinemia_plot <- ggplot(
     x = NULL, y = "Predicted probability", color = "Sex"
   ) +
   publication_theme()
-save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.png", width = 8.5)
+save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.tiff", width = 8.5)
 ```
 
 # Interpretation notes
