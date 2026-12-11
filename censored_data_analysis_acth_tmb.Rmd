@@ -9,6 +9,14 @@ output:
   html_document:
     toc: true
     toc_depth: 3
+knit: |
+  (function(input, encoding) {
+    data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age.csv"
+    project_dir <- dirname(dirname(normalizePath(data_file, mustWork = TRUE)))
+    output_dir <- file.path(project_dir, "Outputs", "analysis_outputs_acth_tmb")
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    rmarkdown::render(input, encoding = encoding, output_dir = output_dir)
+  })
 ---
 
 # Purpose
