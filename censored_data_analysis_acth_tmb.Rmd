@@ -144,16 +144,7 @@ dat <- tibble(
   insulin_reported = i$original,
   acth = a$value, acth_censor = a$censor, acth_reported = a$original,
   season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
-  sex = factor(
-    dplyr::recode(
-      trimws(raw[["Patient Sex"]]),
-      "Castrate" = "Castrated males",
-      "Female" = "Intact females",
-      "Male" = "Intact males",
-      "Spayed" = "Spayed females"
-    ),
-    levels = c("Castrated males", "Intact females", "Intact males", "Spayed females")
-  ),
+  sex = factor(trimws(raw[["Patient Sex"]])),
   age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
   animal_id = factor(trimws(as.character(raw$AnimalID)))
 ) |>
