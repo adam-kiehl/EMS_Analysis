@@ -13,7 +13,7 @@ knit: |
   (function(input, encoding) {
     data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age.csv"
     project_dir <- dirname(dirname(normalizePath(data_file, mustWork = TRUE)))
-    output_dir <- file.path(project_dir, "Outputs", "analysis_outputs_tmb_acth")
+    output_dir <- file.path(project_dir, "Outputs", "analysis_outputs_tmb_acth_age_breed")
     dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
     rmarkdown::render(input, encoding = encoding, output_dir = output_dir)
   })
@@ -23,7 +23,7 @@ knit: |
 
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
-Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, patient age, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
+Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, patient breed (categorical main effect), standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, patient age, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
 
 The principal estimands intentionally match the original analysis:
 
@@ -39,7 +39,7 @@ Censored ACTH observations are represented by their fitted conditional modes dur
 
 # Packages and configuration
 
-```{r setup, message=FALSE, warning=FALSE}
+```{r setup, message=FALSE, warning=FALSE, echo=FALSE}
 library(TMB)
 library(data.table)
 library(dplyr)
@@ -49,7 +49,7 @@ library(knitr)
 library(Matrix)
 library(mvtnorm)
 
-if (!exists("DATA_FILE")) DATA_FILE <- "./Data/ems_dataset_continuous_censored_acth.csv"
+if (!exists("DATA_FILE")) DATA_FILE <- "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
 if (!exists("SEED")) SEED <- 42L
 if (!exists("OPENMP_THREADS")) {
   detected_cores <- parallel::detectCores(logical = FALSE)
@@ -66,7 +66,7 @@ if (!exists("HYPERINSULINEMIA_CUTOFF")) HYPERINSULINEMIA_CUTOFF <- 40
 DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
 PROJECT_DIR <- dirname(dirname(DATA_FILE))
 OUTPUT_DIR <- normalizePath(
-  file.path(PROJECT_DIR, "Outputs", "analysis_outputs_tmb_acth"),
+  file.path(PROJECT_DIR, "Outputs", "analysis_outputs_tmb_acth_age_breed"),
   mustWork = FALSE
 )
 dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
@@ -140,7 +140,7 @@ parse_assay <- function(x, nm) {
   list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
 }
 raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
-req <- c("INSULIN", "Season", "Patient Sex", "Patient Age", "ACTH BASELINE", "AnimalID")
+req <- c("INSULIN", "Season", "Patient Sex", "Patient Age", "ACTH BASELINE", "AnimalID", "Patient Breed")
 if (!all(req %in% names(raw))) stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
 if (any(!is.na(raw[["Patient Age"]]) & !is.finite(suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]]))))))) {
   warning("Some non-missing Patient Age values could not be parsed as numeric and will be excluded.")
@@ -153,10 +153,11 @@ dat <- tibble(
   acth = a$value, acth_censor = a$censor, acth_reported = a$original,
   season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
   sex = factor(trimws(raw[["Patient Sex"]])),
+  breed = factor(na_if(trimws(as.character(raw[["Patient Breed"]])), "")),
   age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
   animal_id = factor(trimws(as.character(raw$AnimalID)))
 ) |>
-  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, is.finite(age), !is.na(season), !is.na(sex), !is.na(animal_id)) |>
+  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, is.finite(age), !is.na(season), !is.na(sex), !is.na(breed), !is.na(animal_id)) |>
   droplevels()
 exact_x <- log(dat$acth[dat$acth_censor == "none"])
 LOG_ACTH_CENTER <- mean(exact_x)
@@ -221,7 +222,7 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 # Design matrices and TMB model
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
-Xy <- model.matrix(~ season * sex, dat)
+Xy <- model.matrix(~ season * sex + breed, dat)
 Xx <- model.matrix(~ season + sex + age, dat)
 left_rows <- which(dat$acth_censor == "left")
 right_rows <- which(dat$acth_censor == "right")
@@ -326,7 +327,11 @@ obj <- MakeADFun(
   inner.control = list(maxit = 2000L, trace = FALSE)
 )
 FIT_RDS <- out("tmb_fit.rds")
-sig <- list(N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q), names = names(obj$par))
+sig <- list(
+  N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
+  names = names(obj$par), insulin_terms = colnames(Xy),
+  acth_terms = colnames(Xx), breed_levels = levels(dat$breed)
+)
 saved <- if (!REFIT_MODEL && file.exists(FIT_RDS)) readRDS(FIT_RDS) else NULL
 checkpoint_ok <- !is.null(saved) && identical(saved$signature, sig) &&
   length(saved$opt$par) == length(obj$par) && identical(names(saved$opt$par), names(obj$par))
@@ -658,14 +663,32 @@ format_ratio_table <- function(x, stratum = NULL) {
 }
 ```
 
-# Standardization over the empirical ACTH distribution
+# Standardization over the empirical ACTH and breed distribution
 
-For each season-by-sex cell, conditional median insulin is standardized over all fitted ACTH values in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
+For each season-by-sex cell, conditional median insulin is standardized over the empirical joint distribution of fitted ACTH values and patient breed in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
 
 ```{r standardized-estimands}
 cell_grid <- make_cell_grid(dat)
-cell_design <- model.matrix(~ season * sex, data = cell_grid)
+# Use the reference breed for the cell baseline; add each observed breed's
+# fitted effect when averaging over the empirical ACTH/breed distribution.
+cell_grid$breed <- factor(levels(dat$breed)[1L], levels = levels(dat$breed))
+cell_design <- model.matrix(~ season * sex + breed, data = cell_grid)
 cell_design <- cell_design[, colnames(Xy), drop = FALSE]
+breed_columns <- grep("^breed", colnames(Xy))
+breed_grid <- data.frame(breed = factor(levels(dat$breed), levels = levels(dat$breed)))
+breed_design <- model.matrix(~breed, data = breed_grid)
+breed_design <- breed_design[, colnames(Xy)[breed_columns], drop = FALSE]
+breed_eta_sim <- if (length(breed_columns)) {
+  beta_y_sim[, breed_columns, drop = FALSE] %*% t(breed_design)
+} else {
+  matrix(0, N_SIM, nlevels(dat$breed))
+}
+breed_eta_hat <- if (length(breed_columns)) {
+  as.vector(breed_design %*% beta_y_hat[breed_columns])
+} else {
+  rep(0, nlevels(dat$breed))
+}
+breed_index <- as.integer(dat$breed)
 cell_ids <- cell_grid$cell_id
 
 base_eta_sim <- beta_y_sim %*% t(cell_design)
@@ -687,14 +710,15 @@ for (chunk_number in seq_along(acth_starts)) {
   index <- first:min(first + ACTH_CHUNK_SIZE - 1L, length(z_acth))
 
   acth_eta_sim <- outer(beta_acth_sim, z_acth[index], "*")
-  median_multiplier_sim <- median_multiplier_sim + rowSums(exp(acth_eta_sim))
+  covariate_eta_sim <- acth_eta_sim + breed_eta_sim[, breed_index[index], drop = FALSE]
+  median_multiplier_sim <- median_multiplier_sim + rowSums(exp(covariate_eta_sim))
   for (cell in seq_len(nrow(cell_grid))) {
-    mu_sim <- sweep(acth_eta_sim, 1L, base_eta_sim[, cell], "+")
+    mu_sim <- sweep(covariate_eta_sim, 1L, base_eta_sim[, cell], "+")
     z_cut_sim <- sweep(log(HYPERINSULINEMIA_CUTOFF) - mu_sim, 1L, total_sd_sim, "/")
     hyper_sim[, cell] <- hyper_sim[, cell] + rowSums(pnorm(z_cut_sim, lower.tail = FALSE))
   }
 
-  acth_eta_hat <- beta_acth_hat * z_acth[index]
+  acth_eta_hat <- beta_acth_hat * z_acth[index] + breed_eta_hat[breed_index[index]]
   median_multiplier_hat_sum <- median_multiplier_hat_sum + sum(exp(acth_eta_hat))
   for (cell in seq_len(nrow(cell_grid))) {
     z_cut_hat <- (log(HYPERINSULINEMIA_CUTOFF) - (base_eta_hat[cell] + acth_eta_hat)) / total_sd_hat
@@ -1034,9 +1058,9 @@ save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.tiff"
 
 # Interpretation notes
 
-The insulin coefficients are on the log-median scale. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
+The insulin coefficients are on the log-median scale. Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
 
-Predicted medians are population-standardized averages of conditional medians, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
+Predicted medians are population-standardized averages of conditional medians over the empirical joint ACTH and breed distribution, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
 
 The hyperinsulinemia estimand is the model-implied probability that insulin exceeds the configured cutoff for a new observation from a randomly selected animal. It includes both insulin residual variation and animal-intercept variation. Its reported interval is a confidence interval, not a credible interval.
 
