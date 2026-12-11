@@ -41,7 +41,7 @@ library(knitr)
 library(Matrix)
 library(mvtnorm)
 
-if (!exists("DATA_FILE")) DATA_FILE <- "./ems_dataset_continuous_censored_acth_age.csv"
+if (!exists("DATA_FILE")) DATA_FILE <- "./Data/ems_dataset_continuous_censored_acth_age.csv"
 if (!exists("SEED")) SEED <- 42L
 if (!exists("OPENMP_THREADS")) {
   detected_cores <- parallel::detectCores(logical = FALSE)
@@ -56,9 +56,9 @@ if (!exists("ACTH_CHUNK_SIZE")) ACTH_CHUNK_SIZE <- 5000L
 if (!exists("HYPERINSULINEMIA_CUTOFF")) HYPERINSULINEMIA_CUTOFF <- 40
 
 DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
-PROJECT_DIR <- dirname(DATA_FILE)
+PROJECT_DIR <- dirname(dirname(DATA_FILE))
 OUTPUT_DIR <- normalizePath(
-  file.path(PROJECT_DIR, "analysis_outputs_acth_tmb"),
+  file.path(PROJECT_DIR, "Outputs", "analysis_outputs_acth_tmb"),
   mustWork = FALSE
 )
 dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
