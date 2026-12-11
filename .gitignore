@@ -226,6 +226,12 @@ __marimo__/
 *.csv
 *.xlsx
 *.txt
+Data/*
+!Data/.gitkeep
+
+# Outputs
+Outputs/*
+!Outputs/.gitkeep
 
 # Documents
 Docs/
