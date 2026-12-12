@@ -139,35 +139,73 @@ parse_assay <- function(x, nm) {
   if (any(!is.na(z) & (!is.finite(v) | is.na(v)))) stop("Unparseable ", nm, " values")
   list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
 }
+
 raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
-req <- c("INSULIN", "Season", "Patient Sex", "Patient Age", "ACTH BASELINE", "AnimalID", "Patient Breed")
-if (!all(req %in% names(raw))) stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
-if (any(!is.na(raw[["Patient Age"]]) & !is.finite(suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]]))))))) {
-  warning("Some non-missing Patient Age values could not be parsed as numeric and will be excluded.")
+
+req <- c(
+  "INSULIN", "Season", "Patient Sex", "Patient Age",
+  "ACTH BASELINE", "AnimalID", "Patient Breed"
+)
+if (!all(req %in% names(raw))) {
+  stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
 }
+
 i <- parse_assay(raw[["INSULIN"]], "INSULIN")
 a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
+
 dat <- tibble(
-  source_row = seq_len(nrow(raw)), insulin = i$value, insulin_censor = i$censor,
+  source_row = seq_len(nrow(raw)),
+  insulin = i$value,
+  insulin_censor = i$censor,
   insulin_reported = i$original,
-  acth = a$value, acth_censor = a$censor, acth_reported = a$original,
-  season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
+  acth = a$value,
+  acth_censor = a$censor,
+  acth_reported = a$original,
+  season = factor(trimws(raw$Season),
+    levels = c("Spring", "Summer", "Fall", "Winter")
+  ),
   sex = factor(trimws(raw[["Patient Sex"]])),
   breed = factor(na_if(trimws(as.character(raw[["Patient Breed"]])), "")),
   age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
   animal_id = factor(trimws(as.character(raw$AnimalID)))
-) |>
-  filter(is.finite(insulin), insulin > 0, is.finite(acth), acth > 0, is.finite(age), !is.na(season), !is.na(sex), !is.na(breed), !is.na(animal_id)) |>
-  droplevels()
+)
+
+# Validate the notebook output without removing observations.
+invalid <- !is.finite(dat$insulin) | dat$insulin <= 0 |
+  !is.finite(dat$acth) | dat$acth <= 0 |
+  !is.finite(dat$age) |
+  is.na(dat$season) |
+  is.na(dat$sex) | trimws(as.character(dat$sex)) == "" |
+  is.na(dat$breed) |
+  is.na(dat$animal_id) | trimws(as.character(dat$animal_id)) == ""
+
+if (any(invalid)) {
+  stop(
+    sum(invalid), " observations fail validation. ",
+    "Correct the notebook cleaning before modeling."
+  )
+}
+
+if (nrow(dat) != nrow(raw)) {
+  stop("Dataset size changed during R preparation.")
+}
+
+dat <- droplevels(dat)
+
 exact_x <- log(dat$acth[dat$acth_censor == "none"])
 LOG_ACTH_CENTER <- mean(exact_x)
 LOG_ACTH_SCALE <- sd(exact_x)
-if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) stop("Invalid exact ACTH scale")
+
+if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) {
+  stop("Invalid exact ACTH scale")
+}
+
 dat <- dat |> mutate(
   insulin_code = unname(c(left = -1L, none = 0L, right = 1L)[insulin_censor]),
   acth_code = unname(c(left = -1L, none = 0L, right = 1L)[acth_censor]),
   animal = as.integer(animal_id) - 1L
 )
+
 write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
 ```
 
