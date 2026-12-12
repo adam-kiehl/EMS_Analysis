@@ -11,7 +11,7 @@ output:
     toc_depth: 3
 knit: |
   (function(input, encoding) {
-    data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age.csv"
+    data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
     project_dir <- dirname(dirname(normalizePath(data_file, mustWork = TRUE)))
     output_dir <- file.path(project_dir, "Outputs", "analysis_outputs_tmb_acth_age_breed")
     dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
@@ -477,29 +477,32 @@ if (convergence_class == "pragmatic") {
 saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
 ```
 
-# Insulin model-fit diagnostics
-The following exploratory diagnostics use randomized quantile residuals to accommodate
-left- and right-censored insulin measurements. For an exact observation, the residual
-is the standard-normal transform of its fitted conditional cumulative probability.
-For a censored observation, that probability is randomized uniformly over the
-interval consistent with the reported censoring bound. The conditional predictions
-use fitted animal intercepts and fitted conditional modes for censored ACTH.
+# Marginal simulation-based insulin model-fit diagnostics
 
-These are **conditional, in-sample diagnostics**, not a formal goodness-of-fit test:
-the animal intercepts and censored ACTH values are estimated from the same data,
-so the residuals need not follow an exact standard normal distribution even under
-a correctly specified model. Interpret patterns, especially in the tails and across
-fitted values, rather than treating small departures as definitive model failure.
+These diagnostics integrate over the modeled distribution of animal-level insulin
+random intercepts rather than conditioning on fitted animal intercepts. The
+marginal log-insulin distribution, conditional on the fitted ACTH values and
+fixed covariates, is normal with variance `sigma_y^2 + tau_y^2`. Randomized
+quantile residuals account for insulin censoring. The reference bands are
+constructed by simulating **new animal intercepts and insulin errors**, retaining
+the observed covariates and animal membership. Thus, observations from the same
+animal remain correlated in each simulated dataset.
 
-```{r insulin-model-fit-diagnostics}
-# Retrieve the conditional modes at the selected fit without modifying the fit.
+**Scope:** ACTH values censored in the source data are held at their fitted
+conditional modes; this is a marginal diagnostic for the *insulin random
+intercepts*, not a full posterior predictive check of the joint ACTH-insulin
+model. For simulated datasets, censoring is applied at the observed threshold
+only for rows with a recorded censoring limit. Uncensored rows are simulated as
+exact measurements because their assay-specific censoring limits are not known.
+Consequently, reference bands are approximate, particularly if censoring is
+common. These plots are exploratory checks, not formal hypothesis tests.
+
+```{r insulin-marginal-simulation-diagnostics}
+# Recover fitted parameters without refitting the model.
 diag_full <- obj$env$parList(obj$env$last.par.best)
-if (length(diag_full$u_y) != D$J || length(diag_full$q) != length(crows)) {
-  stop("Unexpected dimensions for the fitted insulin intercepts or latent ACTH values.")
-}
+if (length(diag_full$q) != length(crows)) stop("Unexpected number of latent ACTH modes.")
 
-# Recover the fitted log-ACTH for censored observations, in the same order
-# used to construct the TMB random-parameter vector q.
+# As in the main analysis, hold censored ACTH at its fitted conditional mode.
 diag_log_acth <- log(dat$acth)
 if (length(left_rows)) {
   diag_log_acth[left_rows] <- diag_log_acth[left_rows] -
@@ -510,21 +513,70 @@ if (length(right_rows)) {
     exp(diag_full$q[length(left_rows) + seq_along(right_rows)])
 }
 
-# Fitted conditional mean and standard deviation on the log-insulin scale.
-diag_eta <- as.vector(Xy %*% diag_full$beta_y) +
-  diag_full$beta_acth * ((diag_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE) +
-  diag_full$u_y[dat$animal + 1L]
+# Integrate out u_y: log(insulin) ~ N(mu, sigma_y^2 + tau_y^2).
+diag_mu <- as.vector(Xy %*% diag_full$beta_y) +
+  diag_full$beta_acth * ((diag_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE)
 diag_sigma <- exp(diag_full$log_sigma_y)
-if (any(!is.finite(diag_eta)) || !is.finite(diag_sigma) || diag_sigma <= 0) {
-  stop("Non-finite fitted values in insulin model diagnostics.")
+diag_tau <- exp(diag_full$log_tau_y)
+diag_sd_marginal <- sqrt(diag_sigma^2 + diag_tau^2)
+diag_bound <- log(dat$insulin)
+diag_left <- dat$insulin_censor == "left"
+diag_right <- dat$insulin_censor == "right"
+diag_animal <- dat$animal + 1L
+if (any(!is.finite(diag_mu)) || any(!is.finite(diag_bound)) ||
+  !is.finite(diag_sd_marginal) || diag_sd_marginal <= 0) {
+  stop("Invalid fitted marginal insulin distribution.")
 }
 
-# Conditional CDF evaluated at the exact measurement or censoring threshold.
-diag_p <- pnorm((log(dat$insulin) - diag_eta) / diag_sigma)
-if (any(!is.finite(diag_p))) stop("Non-finite insulin CDF values.")
+# Transform exact and censored observations to randomized normal scores.
+# The same function is applied to observed and simulated observations.
+diag_to_residual <- function(log_y, is_left, is_right) {
+  prob <- pnorm((log_y - diag_mu) / diag_sd_marginal)
+  if (any(is_left)) prob[is_left] <- runif(sum(is_left)) * prob[is_left]
+  if (any(is_right)) {
+    prob[is_right] <- prob[is_right] +
+      runif(sum(is_right)) * (1 - prob[is_right])
+  }
+  qnorm(pmin(pmax(prob, .Machine$double.eps), 1 - .Machine$double.eps))
+}
 
-# Local RNG scope: diagnostics must not alter the subsequent CI simulation stream.
-diag_u <- local({
+# Simulate the full random-intercept structure, not fitted animal intercepts.
+# Simulated censoring is evaluated at the known bound for originally censored
+# rows; the limitation of unknown bounds for exact rows is described above.
+diag_simulate <- function() {
+  u <- rnorm(D$J, sd = diag_tau)
+  latent <- diag_mu + u[diag_animal] + rnorm(nrow(dat), sd = diag_sigma)
+  sim_left <- diag_left & latent <= diag_bound
+  sim_right <- diag_right & latent >= diag_bound
+  reported <- latent
+  reported[sim_left | sim_right] <- diag_bound[sim_left | sim_right]
+  diag_to_residual(reported, sim_left, sim_right)
+}
+
+# Bins of the fixed-effects fitted median, common to observed and simulations.
+diag_fitted <- exp(diag_mu)
+diag_bins <- cut(diag_mu,
+  breaks = unique(quantile(diag_mu, seq(0, 1, length.out = 21), na.rm = TRUE)),
+  include.lowest = TRUE, labels = FALSE
+)
+if (length(unique(diag_bins)) < 2L) stop("Insufficient fitted-value variation for diagnostics.")
+diag_bin_ids <- sort(unique(diag_bins))
+diag_bin_center <- vapply(
+  diag_bin_ids,
+  function(k) exp(median(diag_mu[diag_bins == k])), numeric(1)
+)
+diag_bin_mean <- function(z) {
+  vapply(
+    diag_bin_ids,
+    function(k) mean(z[diag_bins == k]), numeric(1)
+  )
+}
+
+diag_quantiles <- seq(0.01, 0.99, length.out = 99)
+diag_nsim <- 100L
+
+# Restore the RNG exactly: downstream CI draws are unaffected.
+diag_results <- (function() {
   had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
   if (had_seed) previous_seed <- get(".Random.seed", envir = .GlobalEnv)
   on.exit({
@@ -535,72 +587,83 @@ diag_u <- local({
     }
   })
   set.seed(SEED + 1001L)
-  u <- diag_p
-  left <- dat$insulin_censor == "left"
-  right <- dat$insulin_censor == "right"
-  if (any(left)) u[left] <- runif(sum(left)) * diag_p[left]
-  if (any(right)) u[right] <- diag_p[right] + runif(sum(right)) * (1 - diag_p[right])
-  u
-})
-# Avoid infinite normal scores caused by machine-precision tail probabilities.
-diag_u <- pmin(pmax(diag_u, .Machine$double.eps), 1 - .Machine$double.eps)
-diag_residual <- qnorm(diag_u)
+  observed <- diag_to_residual(diag_bound, diag_left, diag_right)
+  qq_sim <- matrix(NA_real_, nrow = length(diag_quantiles), ncol = diag_nsim)
+  bin_sim <- matrix(NA_real_, nrow = length(diag_bin_ids), ncol = diag_nsim)
+  for (j in seq_len(diag_nsim)) {
+    simulated <- diag_simulate()
+    qq_sim[, j] <- quantile(simulated, diag_quantiles, names = FALSE)
+    bin_sim[, j] <- diag_bin_mean(simulated)
+  }
+  list(observed = observed, qq_sim = qq_sim, bin_sim = bin_sim)
+})()
+diag_residual <- diag_results$observed
 
 diag_data <- data.frame(
-  source_row = dat$source_row,
-  season = dat$season,
-  sex = dat$sex,
+  source_row = dat$source_row, season = dat$season, sex = dat$sex,
   insulin_censor = dat$insulin_censor,
-  fitted_median_insulin = exp(diag_eta),
-  randomized_quantile_residual = diag_residual
+  fitted_marginal_median_insulin = diag_fitted,
+  marginal_randomized_quantile_residual = diag_residual
 )
-write.csv(diag_data, out("insulin_model_fit_residuals.csv"), row.names = FALSE)
+write.csv(diag_data, out("insulin_marginal_diagnostic_residuals.csv"), row.names = FALSE)
 
-# Quantile-quantile plot: systematic curvature or tail departures merit review.
-diag_qq <- ggplot(diag_data, aes(sample = randomized_quantile_residual)) +
-  stat_qq(alpha = 0.15, size = 0.5) +
-  stat_qq_line(color = "#D55E00", linewidth = 0.8) +
+# Pointwise 95% simulation envelope for the marginal residual Q-Q curve.
+diag_qq_data <- data.frame(
+  theoretical = qnorm(diag_quantiles),
+  observed = as.numeric(quantile(diag_residual, diag_quantiles, names = FALSE)),
+  lower = apply(diag_results$qq_sim, 1, quantile, probs = 0.025),
+  upper = apply(diag_results$qq_sim, 1, quantile, probs = 0.975)
+)
+diag_qq <- ggplot(diag_qq_data, aes(theoretical, observed)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
+  geom_abline(intercept = 0, slope = 1, color = "#D55E00") +
+  geom_line(color = "black", linewidth = 0.7) +
   labs(
-    title = "Insulin model: randomized quantile residuals",
-    subtitle = "Conditional on fitted animal intercepts and censored ACTH modes",
+    title = "Marginal insulin residual Q-Q diagnostic",
+    subtitle = "Blue: pointwise 95% simulated envelope (100 datasets)",
     x = "Theoretical normal quantile", y = "Observed residual quantile"
   ) +
   publication_theme()
-save_and_print_plot(diag_qq, "insulin_diagnostic_qq.tiff")
+save_and_print_plot(diag_qq, "insulin_marginal_diagnostic_qq.tiff")
 
-# Thin only the plotted points for readability; retain every row in the CSV.
-diag_plot_rows <- unique(round(seq(1, nrow(diag_data),
-  length.out = min(20000L, nrow(diag_data))
-)))
-diag_scatter <- ggplot(
-  diag_data[diag_plot_rows, ],
-  aes(fitted_median_insulin, randomized_quantile_residual)
-) +
-  geom_point(alpha = 0.12, size = 0.6, color = "#0072B2") +
+# Binned residual means avoid an uninformative dense scatter cloud.
+diag_bin_data <- data.frame(
+  fitted_median = diag_bin_center,
+  observed = diag_bin_mean(diag_residual),
+  lower = apply(diag_results$bin_sim, 1, quantile, probs = 0.025),
+  upper = apply(diag_results$bin_sim, 1, quantile, probs = 0.975)
+)
+diag_trend <- ggplot(diag_bin_data, aes(fitted_median, observed)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_line(color = "#0072B2", linewidth = 0.8) +
+  geom_point(color = "#0072B2", size = 1.8) +
   scale_x_log10() +
   labs(
-    title = "Insulin model: residuals versus fitted median",
-    subtitle = "Up to 20,000 evenly spaced observations shown; log-scaled fitted values",
-    x = "Fitted conditional median insulin (log scale)",
-    y = "Randomized quantile residual"
+    title = "Marginal insulin residuals versus fitted median",
+    subtitle = "Mean residual in 20 fitted-value bins; blue band: simulated 95% envelope",
+    x = "Fixed-effects fitted median insulin (log scale)",
+    y = "Mean marginal randomized quantile residual"
   ) +
   publication_theme()
-save_and_print_plot(diag_scatter, "insulin_diagnostic_residuals_vs_fitted.tiff")
+save_and_print_plot(diag_trend, "insulin_marginal_diagnostic_residual_trend.tiff")
 
-# Look for systematic deviations in the scientific exposure groups.
-diag_groups <- ggplot(diag_data, aes(season, randomized_quantile_residual)) +
+# Retain the primary scientific group check, now using marginal residuals.
+diag_groups <- ggplot(
+  diag_data,
+  aes(season, marginal_randomized_quantile_residual)
+) +
   geom_boxplot(outlier.shape = NA, fill = "grey85", color = "grey30") +
   geom_hline(yintercept = 0, linetype = "dashed", color = "#D55E00") +
   facet_wrap(~sex) +
   coord_cartesian(ylim = c(-4, 4)) +
   labs(
-    title = "Insulin model: residuals by season and sex",
+    title = "Marginal insulin residuals by season and sex",
     subtitle = "Boxplots clipped visually at +/-4; all observations included",
-    x = NULL, y = "Randomized quantile residual"
+    x = NULL, y = "Marginal randomized quantile residual"
   ) +
   publication_theme(11)
-save_and_print_plot(diag_groups, "insulin_diagnostic_residuals_by_season_sex.tiff",
+save_and_print_plot(diag_groups, "insulin_marginal_diagnostic_by_season_sex.tiff",
   width = 10, height = 6
 )
 ```
