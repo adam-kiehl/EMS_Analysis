@@ -477,6 +477,134 @@ if (convergence_class == "pragmatic") {
 saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
 ```
 
+# Insulin model-fit diagnostics
+The following exploratory diagnostics use randomized quantile residuals to accommodate
+left- and right-censored insulin measurements. For an exact observation, the residual
+is the standard-normal transform of its fitted conditional cumulative probability.
+For a censored observation, that probability is randomized uniformly over the
+interval consistent with the reported censoring bound. The conditional predictions
+use fitted animal intercepts and fitted conditional modes for censored ACTH.
+
+These are **conditional, in-sample diagnostics**, not a formal goodness-of-fit test:
+the animal intercepts and censored ACTH values are estimated from the same data,
+so the residuals need not follow an exact standard normal distribution even under
+a correctly specified model. Interpret patterns, especially in the tails and across
+fitted values, rather than treating small departures as definitive model failure.
+
+```{r insulin-model-fit-diagnostics}
+# Retrieve the conditional modes at the selected fit without modifying the fit.
+diag_full <- obj$env$parList(obj$env$last.par.best)
+if (length(diag_full$u_y) != D$J || length(diag_full$q) != length(crows)) {
+  stop("Unexpected dimensions for the fitted insulin intercepts or latent ACTH values.")
+}
+
+# Recover the fitted log-ACTH for censored observations, in the same order
+# used to construct the TMB random-parameter vector q.
+diag_log_acth <- log(dat$acth)
+if (length(left_rows)) {
+  diag_log_acth[left_rows] <- diag_log_acth[left_rows] -
+    exp(diag_full$q[seq_along(left_rows)])
+}
+if (length(right_rows)) {
+  diag_log_acth[right_rows] <- diag_log_acth[right_rows] +
+    exp(diag_full$q[length(left_rows) + seq_along(right_rows)])
+}
+
+# Fitted conditional mean and standard deviation on the log-insulin scale.
+diag_eta <- as.vector(Xy %*% diag_full$beta_y) +
+  diag_full$beta_acth * ((diag_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE) +
+  diag_full$u_y[dat$animal + 1L]
+diag_sigma <- exp(diag_full$log_sigma_y)
+if (any(!is.finite(diag_eta)) || !is.finite(diag_sigma) || diag_sigma <= 0) {
+  stop("Non-finite fitted values in insulin model diagnostics.")
+}
+
+# Conditional CDF evaluated at the exact measurement or censoring threshold.
+diag_p <- pnorm((log(dat$insulin) - diag_eta) / diag_sigma)
+if (any(!is.finite(diag_p))) stop("Non-finite insulin CDF values.")
+
+# Local RNG scope: diagnostics must not alter the subsequent CI simulation stream.
+diag_u <- local({
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_seed) previous_seed <- get(".Random.seed", envir = .GlobalEnv)
+  on.exit({
+    if (had_seed) {
+      assign(".Random.seed", previous_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  })
+  set.seed(SEED + 1001L)
+  u <- diag_p
+  left <- dat$insulin_censor == "left"
+  right <- dat$insulin_censor == "right"
+  if (any(left)) u[left] <- runif(sum(left)) * diag_p[left]
+  if (any(right)) u[right] <- diag_p[right] + runif(sum(right)) * (1 - diag_p[right])
+  u
+})
+# Avoid infinite normal scores caused by machine-precision tail probabilities.
+diag_u <- pmin(pmax(diag_u, .Machine$double.eps), 1 - .Machine$double.eps)
+diag_residual <- qnorm(diag_u)
+
+diag_data <- data.frame(
+  source_row = dat$source_row,
+  season = dat$season,
+  sex = dat$sex,
+  insulin_censor = dat$insulin_censor,
+  fitted_median_insulin = exp(diag_eta),
+  randomized_quantile_residual = diag_residual
+)
+write.csv(diag_data, out("insulin_model_fit_residuals.csv"), row.names = FALSE)
+
+# Quantile-quantile plot: systematic curvature or tail departures merit review.
+diag_qq <- ggplot(diag_data, aes(sample = randomized_quantile_residual)) +
+  stat_qq(alpha = 0.15, size = 0.5) +
+  stat_qq_line(color = "#D55E00", linewidth = 0.8) +
+  labs(
+    title = "Insulin model: randomized quantile residuals",
+    subtitle = "Conditional on fitted animal intercepts and censored ACTH modes",
+    x = "Theoretical normal quantile", y = "Observed residual quantile"
+  ) +
+  publication_theme()
+save_and_print_plot(diag_qq, "insulin_diagnostic_qq.tiff")
+
+# Thin only the plotted points for readability; retain every row in the CSV.
+diag_plot_rows <- unique(round(seq(1, nrow(diag_data),
+  length.out = min(20000L, nrow(diag_data))
+)))
+diag_scatter <- ggplot(
+  diag_data[diag_plot_rows, ],
+  aes(fitted_median_insulin, randomized_quantile_residual)
+) +
+  geom_point(alpha = 0.12, size = 0.6, color = "#0072B2") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  scale_x_log10() +
+  labs(
+    title = "Insulin model: residuals versus fitted median",
+    subtitle = "Up to 20,000 evenly spaced observations shown; log-scaled fitted values",
+    x = "Fitted conditional median insulin (log scale)",
+    y = "Randomized quantile residual"
+  ) +
+  publication_theme()
+save_and_print_plot(diag_scatter, "insulin_diagnostic_residuals_vs_fitted.tiff")
+
+# Look for systematic deviations in the scientific exposure groups.
+diag_groups <- ggplot(diag_data, aes(season, randomized_quantile_residual)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey85", color = "grey30") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "#D55E00") +
+  facet_wrap(~sex) +
+  coord_cartesian(ylim = c(-4, 4)) +
+  labs(
+    title = "Insulin model: residuals by season and sex",
+    subtitle = "Boxplots clipped visually at +/-4; all observations included",
+    x = NULL, y = "Randomized quantile residual"
+  ) +
+  publication_theme(11)
+save_and_print_plot(diag_groups, "insulin_diagnostic_residuals_by_season_sex.tiff",
+  width = 10, height = 6
+)
+```
+
 # Asymptotic confidence simulation
 
 The point estimates below are calculated from the maximum-likelihood estimate itself. Simulations are used only to propagate the joint fixed-parameter covariance through nonlinear standardization, ratios, and probability calculations. They should not be interpreted as posterior draws.
