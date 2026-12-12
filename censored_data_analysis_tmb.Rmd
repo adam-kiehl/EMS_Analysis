@@ -1151,7 +1151,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by sex. Points show maximum-likelihood estimates and horizontal error bars show 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed season distribution; censored ACTH values use fitted conditional modes.
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by sex. Points show maximum-likelihood estimates and vertical error bars show 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed season distribution; censored ACTH values use fitted conditional modes.
 
 ```{r sex-medians-figure}
 sex_medians_plot <- ggplot(
@@ -1165,7 +1165,6 @@ sex_medians_plot <- ggplot(
     title = "Standardized predicted median insulin by sex",
     x = NULL, y = "Predicted median insulin (µIU/mL)"
   ) +
-  coord_flip() +
   publication_theme()
 save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.tiff")
 ```
