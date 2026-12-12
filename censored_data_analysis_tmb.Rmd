@@ -21,21 +21,19 @@ knit: |
 
 # Purpose
 
-**Publication presentation policy.** All draft table and figure captions are Markdown paragraphs outside R chunks. The TIFF images and printed tables contain no explanatory subtitles or embedded captions. Full-precision analytical CSVs are preserved; compact, rounded values are used only for the rendered tables. Insulin is labeled **µIU/mL**, an assumed unit that should be verified against the assay documentation before submission.
+All draft table and figure captions are Markdown paragraphs outside R chunks. The TIFF images and printed tables contain no explanatory subtitles or embedded captions. Full-precision analytical CSVs are preserved; compact, rounded values are used only for the rendered tables. Insulin is labeled **µIU/mL**.
 
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
-Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, patient breed (categorical main effect), standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, patient age, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
+Insulin and ACTH were jointly modeled using censored lognormal mixed-effects regressions, with separate animal-level random intercepts. The insulin model included season, sex, their interaction, breed, and standardized log-ACTH as predictors. The ACTH submodel included season, sex, and age.
 
-The principal estimands intentionally match the original analysis:
+The principal estimands are:
 
 1. three standardized predicted-median insulin tables,
 2. four tables of pairwise ratios of standardized predicted medians, and
 3. one season-by-sex table of predicted hyperinsulinemia probabilities.
 
-Predicted medians remain the primary insulin summary because the outcome model is lognormal. For a conditional lognormal distribution, `exp(mu)` is the median; the arithmetic mean is a different, more upper-tail-sensitive estimand. In this frequentist analysis, point estimates are plug-in maximum-likelihood estimates. Uncertainty intervals are 95% asymptotic confidence intervals obtained by simulating fixed parameters from their joint multivariate-normal approximation and transforming each simulation through the complete estimand.
-
-Pairwise tables report ratios and 95% confidence intervals. They do not report the proportion of simulated values above 1 because that quantity is neither a posterior probability nor a conventional frequentist p-value. Hyperinsulinemia remains a valid model-implied predicted probability; only its uncertainty interpretation changes from a credible interval to a confidence interval.
+Predicted medians are the primary insulin summary because the outcome model is lognormal. For a conditional lognormal distribution, `exp(mu)` is the median; the arithmetic mean is a different, more upper-tail-sensitive estimand. In this frequentist analysis, point estimates are plug-in maximum-likelihood estimates. Uncertainty intervals are 95% asymptotic confidence intervals obtained by simulating fixed parameters from their joint multivariate-normal approximation and transforming each simulation through the complete estimand.
 
 Censored ACTH observations are represented by their fitted conditional modes during standardization. The implications of conditioning on these fitted values, rather than integrating over their full posterior distribution as in the Bayesian analysis, should be considered when comparing the two analyses.
 
@@ -130,7 +128,7 @@ knitr::opts_chunk$set(
 
 # Import and prepare data
 
-The source assays are parsed into a reported numeric bound and a censoring direction. Complete-case filtering is applied to the covariates required by the prespecified joint model. The exported `analysis_dataset.csv` preserves observation-level values and censoring indicators; it is not a publication-formatted table.
+The source assays are parsed into a reported numeric bound and a censoring direction. Complete-case filtering is applied to the covariates required by the prespecified joint model. The exported `analysis_dataset.csv` preserves observation-level values and censoring indicators for reproducibility.
 
 ```{r data}
 parse_assay <- function(x, nm) {
@@ -267,7 +265,7 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 
 # Design matrices and TMB model
 
-The following section constructs the existing insulin and ACTH design matrices and compiles the joint likelihood. **No statistical specification or likelihood contribution is changed for publication formatting.** The generated C++ file and fitted-model checkpoint remain analysis artifacts.
+The following section constructs the existing insulin and ACTH design matrices and compiles the joint likelihood. The generated C++ file and fitted-model checkpoint are saved as analysis artifacts.
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
 Xy <- model.matrix(~ season * sex + breed, dat)
@@ -551,8 +549,6 @@ if (convergence_class == "pragmatic") {
 saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
 ```
 
-# Marginal simulation-based insulin model-fit diagnostics
-
 These diagnostics integrate over the modeled distribution of animal-level insulin
 random intercepts rather than conditioning on fitted animal intercepts. The
 marginal log-insulin distribution, conditional on the fitted ACTH values and
@@ -747,10 +743,6 @@ save_and_print_plot(diag_groups, "insulin_marginal_diagnostic_by_season_sex.tiff
 )
 ```
 
-# Asymptotic confidence simulation
-
-The point estimates below are calculated from the maximum-likelihood estimate itself. Simulations are used only to propagate the joint fixed-parameter covariance through nonlinear standardization, ratios, and probability calculations. They should not be interpreted as posterior draws.
-
 ```{r confidence-simulation}
 if (N_SIM < 1000L) warning("N_SIM below 1,000 may produce unstable interval endpoints.")
 
@@ -825,9 +817,7 @@ write.csv(
 )
 ```
 
-# Post-fitting helpers
-
-These helpers calculate the existing standardized estimands and pairwise inference. Publication formatting is deliberately isolated in `publication_table()`: it combines an estimate with its confidence interval and formats p-values **only when printing**. The underlying objects and CSV exports retain their original numeric columns and precision.
+# Standardized predicted medians
 
 ```{r result-helpers}
 make_cell_grid <- function(data) {
@@ -972,8 +962,6 @@ format_ratio_table <- function(x, stratum = NULL) {
 }
 ```
 
-# Standardization over the empirical ACTH and breed distribution
-
 For each season-by-sex cell, conditional median insulin is standardized over the empirical joint distribution of fitted ACTH values and patient breed in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
 
 ```{r standardized-estimands}
@@ -1052,8 +1040,6 @@ sex_median_sim <- weighted_group_values(cell_median_sim, cell_grid, "sex", seaso
 season_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "season", sex_weights)
 sex_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "sex", season_weights)
 ```
-
-# Standardized predicted medians
 
 ## Season predicted medians
 
@@ -1349,9 +1335,9 @@ save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.t
 
 # Hyperinsulinemia analysis
 
-The model-based probability is a population-level prediction that incorporates both insulin residual variance and animal-intercept variance. The dashed reference in the figure is instead an observed sample proportion; the two summaries are not directly standardized in the same way. The cutoff and observed-rate calculation are unchanged.
+The model-based probability is a population-level prediction that incorporates both insulin residual variance and animal-intercept variance. The dashed reference in the figure is an observed sample proportion; the two summaries are not directly standardized in the same way. The cutoff and observed-rate calculation are unchanged.
 
-**Draft table caption.** Model-predicted probability (%) of hyperinsulinemia by season and sex, defined as insulin exceeding `HYPERINSULINEMIA_CUTOFF` µIU/mL (40 µIU/mL under the default configuration). Estimates are standardized over the empirical ACTH and breed distribution; predictions for a new observation include both insulin residual and animal-intercept variability. Intervals are 95% asymptotic CIs, not credible intervals.
+**Draft table caption.** Model-predicted probability (%) of hyperinsulinemia by season and sex, defined as insulin exceeding 40 µIU/mL. Estimates are standardized over the empirical ACTH and breed distribution; predictions for a new observation include both insulin residual and animal-intercept variability. Intervals are 95% asymptotic CIs, not credible intervals.
 
 ```{r hyperinsulinemia}
 # Observed hyperinsulinemia includes any right-censored insulin result (">"),
@@ -1386,7 +1372,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Model-predicted hyperinsulinemia probability by season and sex, with hyperinsulinemia defined as insulin exceeding `HYPERINSULINEMIA_CUTOFF` µIU/mL (default: 40 µIU/mL). Points are maximum-likelihood predictions and bars are 95% CIs, standardized over empirical ACTH and breed distributions and including residual and animal-intercept variability. The dashed horizontal line is the overall observed proportion in the analysis dataset, which is not standardized in the same way as the predictions; right-censored insulin results count as observed hyperinsulinemia under the script’s definition.
+**Draft figure caption.** Model-predicted hyperinsulinemia probability by season and sex, with hyperinsulinemia defined as insulin exceeding 40 µIU/mL. Points are maximum-likelihood predictions and bars are 95% CIs, standardized over empirical ACTH and breed distributions and including residual and animal-intercept variability. The dashed horizontal line is the overall observed proportion in the analysis dataset, which is not standardized in the same way as the predictions; right-censored insulin results count as observed hyperinsulinemia under the script’s definition.
 
 ```{r hyperinsulinemia-figure}
 hyperinsulinemia_plot <- ggplot(
