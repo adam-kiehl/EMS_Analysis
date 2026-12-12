@@ -225,6 +225,13 @@ __marimo__/
 # Data files
 *.csv
 *.xlsx
+*.txt
+Data/*
+!Data/.gitkeep
+
+# Outputs
+Outputs/*
+!Outputs/.gitkeep
 
 # Documents
 Docs/
@@ -237,7 +244,13 @@ zzOLD/
 .Rhistory
 *.Rproj
 .Rproj.user/
+*.rds
 
 # Analysis output
 analysis_outputs/*
 !analysis_outputs/.gitkeep
+analysis_outputs_acth/*
+analysis_outputs_acth_tmb/*
+
+# Mac
+.DS_Store
