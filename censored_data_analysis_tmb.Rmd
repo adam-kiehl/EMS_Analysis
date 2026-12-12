@@ -21,6 +21,8 @@ knit: |
 
 # Purpose
 
+**Publication presentation policy.** All draft table and figure captions are Markdown paragraphs outside R chunks. The TIFF images and printed tables contain no explanatory subtitles or embedded captions. Full-precision analytical CSVs are preserved; compact, rounded values are used only for the rendered tables. Insulin is labeled **µIU/mL**, an assumed unit that should be verified against the assay documentation before submission.
+
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
 Insulin follows a censored lognormal mixed-effects regression. Its linear predictor contains season, patient sex, their interaction, patient breed (categorical main effect), standardized latent log-ACTH, and an animal random intercept. Latent log-ACTH follows a Gaussian mixed-effects submodel containing season, patient sex, patient age, and a separate animal random intercept. The two animal intercepts are modeled as independent, matching the primary Bayesian specification.
@@ -128,6 +130,8 @@ knitr::opts_chunk$set(
 
 # Import and prepare data
 
+The source assays are parsed into a reported numeric bound and a censoring direction. Complete-case filtering is applied to the covariates required by the prespecified joint model. The exported `analysis_dataset.csv` preserves observation-level values and censoring indicators; it is not a publication-formatted table.
+
 ```{r data}
 parse_assay <- function(x, nm) {
   z <- trimws(as.character(x))
@@ -214,6 +218,10 @@ write.csv(dat, out("analysis_dataset.csv"), row.names = FALSE)
 
 The following tables describe the frequency of left- or right-censored observations by season and sex. These summaries are descriptive and are not used as substitutes for the censored likelihood.
 
+**Draft table caption: Insulin censoring.** Frequency of left- or right-censored insulin observations by season and sex. Entries are censored observations / total observations (percentage). Counts refer to measurements, not unique animals; the margins include all observations in the corresponding group.
+
+**Draft table caption: ACTH censoring.** Frequency of left- or right-censored baseline ACTH observations by season and sex. Entries are censored observations / total observations (percentage). Counts refer to measurements, not unique animals; the margins include all observations in the corresponding group.
+
 ```{r censoring-summary}
 make_censoring_table <- function(data, censor_variable) {
   censor_sym <- rlang::sym(censor_variable)
@@ -251,13 +259,15 @@ make_censoring_table <- function(data, censor_variable) {
 
 insulin_censoring_table <- make_censoring_table(dat, "insulin_censor")
 acth_censoring_table <- make_censoring_table(dat, "acth_censor")
-print(kable(insulin_censoring_table, caption = "Insulin censoring"))
-print(kable(acth_censoring_table, caption = "ACTH censoring"))
+print(kable(insulin_censoring_table, booktabs = TRUE))
+print(kable(acth_censoring_table, booktabs = TRUE))
 write.csv(insulin_censoring_table, out("insulin_censoring_contingency_table.csv"), row.names = FALSE)
 write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row.names = FALSE)
 ```
 
 # Design matrices and TMB model
+
+The following section constructs the existing insulin and ACTH design matrices and compiles the joint likelihood. **No statistical specification or likelihood contribution is changed for publication formatting.** The generated C++ file and fitted-model checkpoint remain analysis artifacts.
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
 Xy <- model.matrix(~ season * sex + breed, dat)
@@ -354,6 +364,12 @@ invisible(capture.output(
 ```
 
 # Fit and validate the model
+
+The staged optimization, Hessian checks, and convergence gates below are retained without modification. The accompanying tables are **internal numerical diagnostics**, not proposed manuscript exhibits. Their exported CSVs retain their original structure and full precision.
+
+**Internal diagnostic table: Largest information-scaled fixed-parameter scores.** The ten parameters with the largest absolute information-scaled scores are shown, together with their estimates, raw gradients, and Newton steps. Parameter identifiers correspond to the TMB model matrices; these are numerical convergence checks, not inferential effect estimates.
+
+**Internal diagnostic table: Model convergence summary.** Reports optimizer status, objective value, gradient and scaled-score magnitudes, Newton-step magnitude, Hessian status, and the prespecified convergence classification. This table is retained for internal assessment only.
 
 ```{r fit}
 `%||%` <- function(x, y) if (is.null(x)) y else x
@@ -483,7 +499,13 @@ gradient_table <- data.frame(
   scaled_score = scaled_score[worst], newton_step = newton_step[worst]
 )
 write.csv(gradient_table, out("largest_gradient_components.csv"), row.names = FALSE)
-print(kable(gradient_table, caption = "Largest information-scaled fixed-parameter scores"))
+# Display-friendly diagnostic names and scientific notation; CSV remains unchanged.
+gradient_display <- gradient_table
+names(gradient_display) <- c("Parameter", "Estimate", "Raw gradient", "Scaled score", "Newton step")
+for (column in names(gradient_display)[-1L]) {
+  gradient_display[[column]] <- formatC(gradient_display[[column]], format = "e", digits = 3)
+}
+print(kable(gradient_display, booktabs = TRUE))
 
 max_scaled <- max(abs(scaled_score))
 max_step <- max(abs(newton_step), na.rm = TRUE)
@@ -496,7 +518,21 @@ diag_table <- data.frame(
   max_abs_scaled_score = max_scaled, max_abs_newton_step = max_step,
   pd_hessian = sdr$pdHess, convergence_class = convergence_class
 )
-print(kable(diag_table))
+# Vertical presentation avoids an excessively wide internal diagnostics table.
+diagnostic_display <- data.frame(
+  Diagnostic = c(
+    "Optimizer code", "Optimizer message", "Objective", "Iterations",
+    "Maximum absolute raw gradient", "Maximum absolute scaled score",
+    "Maximum absolute Newton step", "Positive-definite Hessian", "Convergence classification"
+  ),
+  Value = c(
+    as.character(opt$convergence), opt$message, sprintf("%.6f", opt$objective),
+    as.character(opt$iterations), sprintf("%.3e", max(abs(grad))),
+    sprintf("%.3e", max_scaled), sprintf("%.3e", max_step),
+    if (sdr$pdHess) "Yes" else "No", convergence_class
+  )
+)
+print(kable(diagnostic_display, booktabs = TRUE))
 write.csv(diag_table, out("model_diagnostics.csv"), row.names = FALSE)
 if (convergence_class == "failed") {
   stop(
@@ -534,6 +570,14 @@ only for rows with a recorded censoring limit. Uncensored rows are simulated as
 exact measurements because their assay-specific censoring limits are not known.
 Consequently, reference bands are approximate, particularly if censoring is
 common. These plots are exploratory checks, not formal hypothesis tests.
+
+**Internal diagnostic figure: Marginal insulin residual Q-Q plot.** Observed randomized quantile residuals are compared with theoretical normal quantiles. The blue band is a pointwise 95% simulation envelope from 100 datasets; the gray line indicates the normal-reference relationship. Simulations draw new animal intercepts and insulin errors while preserving the observed covariates and animal membership.
+
+**Internal diagnostic figure: Marginal residuals versus fitted insulin.** Points show mean randomized quantile residuals in approximately 20 bins of fitted fixed-effects median insulin (µIU/mL; logarithmic horizontal axis). The blue band is a pointwise 95% simulation envelope based on 100 datasets; the dashed line marks zero.
+
+**Internal diagnostic figure: Marginal residuals by season and sex.** Boxplots show randomized quantile residuals for each season within sex. The vertical display is restricted to ±4 for readability, without excluding observations from boxplot calculations; outlier points are suppressed. The dashed line marks zero.
+
+For all three diagnostics, censored ACTH is held at fitted conditional modes, and simulation envelopes approximate the marginal insulin model rather than a full joint posterior predictive distribution. Censoring limits are only known for observations originally recorded as censored. These figures are exploratory internal diagnostics, not formal hypothesis tests.
 
 ```{r insulin-marginal-simulation-diagnostics}
 # Recover fitted parameters without refitting the model.
@@ -654,11 +698,10 @@ diag_qq_data <- data.frame(
 )
 diag_qq <- ggplot(diag_qq_data, aes(theoretical, observed)) +
   geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
-  geom_abline(intercept = 0, slope = 1, color = "#D55E00") +
+  geom_abline(intercept = 0, slope = 1, color = "grey40") +
   geom_line(color = "black", linewidth = 0.7) +
   labs(
     title = "Marginal insulin residual Q-Q diagnostic",
-    subtitle = "Blue: pointwise 95% simulated envelope (100 datasets)",
     x = "Theoretical normal quantile", y = "Observed residual quantile"
   ) +
   publication_theme()
@@ -674,13 +717,12 @@ diag_bin_data <- data.frame(
 diag_trend <- ggplot(diag_bin_data, aes(fitted_median, observed)) +
   geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
-  geom_line(color = "#0072B2", linewidth = 0.8) +
-  geom_point(color = "#0072B2", size = 1.8) +
+  geom_line(color = "grey25", linewidth = 0.8) +
+  geom_point(color = "grey25", size = 1.8) +
   scale_x_log10() +
   labs(
     title = "Marginal insulin residuals versus fitted median",
-    subtitle = "Mean residual in 20 fitted-value bins; blue band: simulated 95% envelope",
-    x = "Fixed-effects fitted median insulin (log scale)",
+    x = "Fixed-effects fitted median insulin (µIU/mL; log scale)",
     y = "Mean marginal randomized quantile residual"
   ) +
   publication_theme()
@@ -691,13 +733,12 @@ diag_groups <- ggplot(
   diag_data,
   aes(season, marginal_randomized_quantile_residual)
 ) +
-  geom_boxplot(outlier.shape = NA, fill = "grey85", color = "grey30") +
+  geom_boxplot(outlier.shape = NA, fill = "grey90", color = "grey30") +
   geom_hline(yintercept = 0, linetype = "dashed", color = "#D55E00") +
   facet_wrap(~sex) +
   coord_cartesian(ylim = c(-4, 4)) +
   labs(
     title = "Marginal insulin residuals by season and sex",
-    subtitle = "Boxplots clipped visually at +/-4; all observations included",
     x = NULL, y = "Marginal randomized quantile residual"
   ) +
   publication_theme(11)
@@ -786,6 +827,8 @@ write.csv(
 
 # Post-fitting helpers
 
+These helpers calculate the existing standardized estimands and pairwise inference. Publication formatting is deliberately isolated in `publication_table()`: it combines an estimate with its confidence interval and formats p-values **only when printing**. The underlying objects and CSV exports retain their original numeric columns and precision.
+
 ```{r result-helpers}
 make_cell_grid <- function(data) {
   expand.grid(
@@ -873,12 +916,49 @@ all_pairwise_ratios <- function(simulation_matrix, point_estimates, strata = NUL
   result |> mutate(p_value_holm = p.adjust(p_value, method = "holm"))
 }
 
-write_and_print <- function(x, filename, caption = filename) {
+# Export the unrounded analytical table; format a separate copy for the report.
+# Captions are Markdown outside code chunks, never kable captions.
+format_ci <- function(est, lo, hi, digits = 1L) {
+  fmt <- paste0("%.", digits, "f")
+  paste0(sprintf(fmt, est), " (", sprintf(fmt, lo), "–", sprintf(fmt, hi), ")")
+}
+format_p <- function(p) {
+  ifelse(is.na(p), "NA", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+}
+publication_table <- function(x, type = "generic") {
+  if (type == "median") {
+    return(x |>
+      transmute(across(any_of(c("Season", "Sex"))),
+        `Predicted median insulin (µIU/mL), 95% CI` =
+          format_ci(`Predicted median insulin`, `Lower 95% CI`, `Upper 95% CI`)
+      ))
+  }
+  if (type == "hyper") {
+    return(x |>
+      transmute(Season, Sex,
+        `Predicted hyperinsulinemia (%), 95% CI` =
+          format_ci(`Predicted hyperinsulinemia (%)`, `Lower 95% CI (%)`, `Upper 95% CI (%)`)
+      ))
+  }
+  if (type == "ratio") {
+    group <- intersect(c("Season", "Sex"), names(x))
+    return(x |>
+      transmute(across(all_of(group)), Contrast,
+        `Ratio (95% CI)` = format_ci(
+          `Ratio of predicted medians`,
+          `Lower 95% CI`, `Upper 95% CI`, 2L
+        ),
+        `Raw p-value` = format_p(`Raw p-value`),
+        `Holm-adjusted p-value` = format_p(`Holm-adjusted p-value`)
+      ))
+  }
+  x
+}
+write_and_print <- function(x, filename, caption = filename, type = "generic") {
   write.csv(x, out(filename), row.names = FALSE)
-  print(kable(x, caption = caption, digits = 4))
+  print(knitr::kable(publication_table(x, type), booktabs = TRUE, align = NULL))
   invisible(x)
 }
-
 format_ratio_table <- function(x, stratum = NULL) {
   keep <- c(stratum, "contrast", "ratio", "lo95", "hi95", "p_value", "p_value_holm")
   answer <- x |> select(all_of(keep))
@@ -977,6 +1057,8 @@ sex_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "sex", seaso
 
 ## Season predicted medians
 
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Season-specific estimates are additionally averaged over the observed sex distribution.
+
 ```{r season-medians}
 predicted_medians_by_season <- bind_cols(
   data.frame(season = colnames(season_median_sim)),
@@ -991,9 +1073,14 @@ predicted_medians_by_season_table <- predicted_medians_by_season |>
   )
 write_and_print(
   predicted_medians_by_season_table, "predicted_medians_by_season.csv",
-  "Standardized predicted median insulin by season"
+  "Standardized predicted median insulin by season",
+  type = "median"
 )
+```
 
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season. Points indicate maximum-likelihood estimates and error bars indicate 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed sex distribution; censored ACTH values use fitted conditional modes.
+
+```{r season-medians-figure}
 season_medians_plot <- ggplot(
   predicted_medians_by_season,
   aes(season, predicted_median, color = season)
@@ -1003,14 +1090,15 @@ season_medians_plot <- ggplot(
   scale_color_manual(values = plot_colors, guide = "none") +
   labs(
     title = "Standardized predicted median insulin by season",
-    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
-    x = NULL, y = "Predicted median insulin"
+    x = NULL, y = "Predicted median insulin (µIU/mL)"
   ) +
   publication_theme()
 save_and_print_plot(season_medians_plot, "predicted_medians_by_season.tiff")
 ```
 
 ## Sex predicted medians
+
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Sex-specific estimates are additionally averaged over the observed season distribution.
 
 ```{r sex-medians}
 predicted_medians_by_sex <- bind_cols(
@@ -1026,9 +1114,14 @@ predicted_medians_by_sex_table <- predicted_medians_by_sex |>
   )
 write_and_print(
   predicted_medians_by_sex_table, "predicted_medians_by_sex.csv",
-  "Standardized predicted median insulin by sex"
+  "Standardized predicted median insulin by sex",
+  type = "median"
 )
+```
 
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by sex. Points show maximum-likelihood estimates and horizontal error bars show 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed season distribution; censored ACTH values use fitted conditional modes.
+
+```{r sex-medians-figure}
 sex_medians_plot <- ggplot(
   predicted_medians_by_sex,
   aes(sex, predicted_median, color = sex)
@@ -1038,14 +1131,16 @@ sex_medians_plot <- ggplot(
   scale_color_manual(values = plot_colors, guide = "none") +
   labs(
     title = "Standardized predicted median insulin by sex",
-    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
-    x = NULL, y = "Predicted median insulin"
+    x = NULL, y = "Predicted median insulin (µIU/mL)"
   ) +
+  coord_flip() +
   publication_theme()
 save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.tiff")
 ```
 
 ## Season-by-sex predicted medians
+
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Estimates are calculated separately for each season-by-sex combination.
 
 ```{r cell-medians}
 predicted_medians_by_cell <- bind_cols(
@@ -1062,9 +1157,14 @@ predicted_medians_by_cell_table <- predicted_medians_by_cell |>
   )
 write_and_print(
   predicted_medians_by_cell_table, "predicted_medians_by_season_sex.csv",
-  "Standardized predicted median insulin by season and sex"
+  "Standardized predicted median insulin by season and sex",
+  type = "median"
 )
+```
 
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Colored points represent sex categories; error bars show 95% CIs. Each estimate is standardized over the empirical ACTH and breed distribution, with censored ACTH represented by fitted conditional modes.
+
+```{r cell-medians-figure}
 cell_medians_plot <- ggplot(
   predicted_medians_by_cell,
   aes(season, predicted_median, color = sex, group = sex)
@@ -1077,8 +1177,7 @@ cell_medians_plot <- ggplot(
   scale_color_manual(values = plot_colors) +
   labs(
     title = "Standardized predicted median insulin by season and sex",
-    subtitle = "Maximum-likelihood estimates and 95% confidence intervals",
-    x = NULL, y = "Predicted median insulin", color = "Sex"
+    x = NULL, y = "Predicted median insulin (µIU/mL)", color = "Sex"
   ) +
   publication_theme()
 save_and_print_plot(cell_medians_plot, "predicted_medians_by_season_sex.tiff", width = 8.5)
@@ -1090,24 +1189,30 @@ Ratios above 1 indicate a larger predicted median for the first category named i
 
 ## Season pairwise ratios
 
+**Draft table caption.** Pairwise ratios of standardized predicted median insulin across seasons. Each ratio is the standardized predicted median insulin in the first named group divided by that in the second; values above 1 favor the first group. CIs are 95% asymptotic confidence intervals; raw p-values are two-sided Wald approximations on the log-ratio scale. Holm adjustment is applied across all contrasts in this table, including all strata where applicable. Season estimates are additionally averaged over the observed sex distribution.
+
 ```{r season-ratios}
 season_ratios <- all_pairwise_ratios(season_median_sim, season_median_hat,
   numerator_label = "numerator_season", denominator_label = "denominator_season"
 )
 write_and_print(
   format_ratio_table(season_ratios),
-  "pairwise_season_ratios.csv", "Pairwise season ratios"
+  "pairwise_season_ratios.csv", "Pairwise season ratios",
+  type = "ratio"
 )
+```
 
-season_ratios_plot <- ggplot(season_ratios, aes(reorder(contrast, ratio), ratio)) +
+**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across seasons. Points show ratios of maximum-likelihood estimates and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named season. Estimates are standardized over ACTH, breed, and the observed sex distribution.
+
+```{r season-ratios-figure}
+season_ratios_plot <- ggplot(season_ratios, aes(factor(contrast, levels = rev(unique(contrast))), ratio)) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
   geom_point(size = 2.8, color = "#0072B2") +
   coord_flip() +
-  scale_y_log10() +
+  scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
   labs(
     title = "Pairwise ratios of predicted median insulin by season",
-    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
@@ -1116,24 +1221,30 @@ save_and_print_plot(season_ratios_plot, "pairwise_season_ratios.tiff", height = 
 
 ## Sex pairwise ratios
 
+**Draft table caption.** Pairwise ratios of standardized predicted median insulin across sex categories. Each ratio is the standardized predicted median insulin in the first named group divided by that in the second; values above 1 favor the first group. CIs are 95% asymptotic confidence intervals; raw p-values are two-sided Wald approximations on the log-ratio scale. Holm adjustment is applied across all contrasts in this table, including all strata where applicable. Sex estimates are additionally averaged over the observed season distribution.
+
 ```{r sex-ratios}
 sex_ratios <- all_pairwise_ratios(sex_median_sim, sex_median_hat,
   numerator_label = "numerator_sex", denominator_label = "denominator_sex"
 )
 write_and_print(
   format_ratio_table(sex_ratios),
-  "pairwise_sex_ratios.csv", "Pairwise sex ratios"
+  "pairwise_sex_ratios.csv", "Pairwise sex ratios",
+  type = "ratio"
 )
+```
 
-sex_ratios_plot <- ggplot(sex_ratios, aes(reorder(contrast, ratio), ratio)) +
+**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across sex categories. Points show ratios and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named sex category. Estimates are standardized over ACTH, breed, and the observed season distribution.
+
+```{r sex-ratios-figure}
+sex_ratios_plot <- ggplot(sex_ratios, aes(factor(contrast, levels = rev(unique(contrast))), ratio)) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.7) +
   geom_point(size = 2.8, color = "#D55E00") +
   coord_flip() +
-  scale_y_log10() +
+  scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
   labs(
     title = "Pairwise ratios of predicted median insulin by sex",
-    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme()
@@ -1141,6 +1252,8 @@ save_and_print_plot(sex_ratios_plot, "pairwise_sex_ratios.tiff", height = 5.8)
 ```
 
 ## Season within sex pairwise ratios
+
+**Draft table caption.** Pairwise season ratios of standardized predicted median insulin within each sex category. Each ratio is the standardized predicted median insulin in the first named group divided by that in the second; values above 1 favor the first group. CIs are 95% asymptotic confidence intervals; raw p-values are two-sided Wald approximations on the log-ratio scale. Holm adjustment is applied across all contrasts in this table, including all strata where applicable. All sex strata share one Holm adjustment family.
 
 ```{r season-within-sex-ratios}
 season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level) {
@@ -1156,22 +1269,26 @@ season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level
 }))
 write_and_print(
   format_ratio_table(season_within_sex_ratios, "sex"),
-  "pairwise_season_within_sex_ratios.csv", "Season ratios within sex"
+  "pairwise_season_within_sex_ratios.csv", "Season ratios within sex",
+  type = "ratio"
 )
+```
 
+**Draft figure caption.** Pairwise season ratios of standardized predicted median insulin within each sex category. Each panel displays the same ordered season contrasts. Points and bars represent ratios and 95% CIs; the dashed line at 1 denotes equality. The ratio axis is logarithmic. Predictions are standardized over empirical ACTH and breed distributions.
+
+```{r season-within-sex-ratios-figure}
 season_within_sex_plot <- ggplot(
   season_within_sex_ratios,
-  aes(reorder(contrast, ratio), ratio)
+  aes(factor(contrast, levels = rev(unique(contrast))), ratio)
 ) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
   geom_point(size = 2.3, color = "#0072B2") +
   coord_flip() +
-  scale_y_log10() +
+  scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
   facet_wrap(~sex, scales = "free_y") +
   labs(
     title = "Season ratios of predicted median insulin within sex",
-    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
@@ -1181,6 +1298,8 @@ save_and_print_plot(season_within_sex_plot, "pairwise_season_within_sex_ratios.t
 ```
 
 ## Sex within season pairwise ratios
+
+**Draft table caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each ratio is the standardized predicted median insulin in the first named group divided by that in the second; values above 1 favor the first group. CIs are 95% asymptotic confidence intervals; raw p-values are two-sided Wald approximations on the log-ratio scale. Holm adjustment is applied across all contrasts in this table, including all strata where applicable. All season strata share one Holm adjustment family.
 
 ```{r sex-within-season-ratios}
 sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season_level) {
@@ -1196,22 +1315,30 @@ sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season
 }))
 write_and_print(
   format_ratio_table(sex_within_season_ratios, "season"),
-  "pairwise_sex_within_season_ratios.csv", "Sex ratios within season"
+  "pairwise_sex_within_season_ratios.csv", "Sex ratios within season",
+  type = "ratio"
 )
 
+# Line breaks are for the plotted category labels only; contrasts in the CSV
+# retain their original text and all ratios remain unchanged.
+```
+
+**Draft figure caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each panel uses the same contrast order; long sex labels wrap after “vs.” Points and bars show ratios and 95% CIs on a logarithmic axis, with the dashed line at 1 indicating equality. Predictions are standardized over empirical ACTH and breed distributions.
+
+```{r sex-within-season-ratios-figure}
 sex_within_season_plot <- ggplot(
   sex_within_season_ratios,
-  aes(reorder(contrast, ratio), ratio)
+  aes(factor(contrast, levels = rev(unique(contrast))), ratio)
 ) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
   geom_point(size = 2.3, color = "#D55E00") +
+  scale_x_discrete(labels = function(x) sub(" vs ", " vs\n", x, fixed = TRUE)) +
   coord_flip() +
-  scale_y_log10() +
+  scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
   facet_wrap(~season, scales = "free_y") +
   labs(
     title = "Sex ratios of predicted median insulin within season",
-    subtitle = "95% confidence intervals",
     x = NULL, y = "Ratio of predicted medians (log scale)"
   ) +
   publication_theme(11)
@@ -1221,6 +1348,10 @@ save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.t
 ```
 
 # Hyperinsulinemia analysis
+
+The model-based probability is a population-level prediction that incorporates both insulin residual variance and animal-intercept variance. The dashed reference in the figure is instead an observed sample proportion; the two summaries are not directly standardized in the same way. The cutoff and observed-rate calculation are unchanged.
+
+**Draft table caption.** Model-predicted probability (%) of hyperinsulinemia by season and sex, defined as insulin exceeding `HYPERINSULINEMIA_CUTOFF` µIU/mL (40 µIU/mL under the default configuration). Estimates are standardized over the empirical ACTH and breed distribution; predictions for a new observation include both insulin residual and animal-intercept variability. Intervals are 95% asymptotic CIs, not credible intervals.
 
 ```{r hyperinsulinemia}
 # Observed hyperinsulinemia includes any right-censored insulin result (">"),
@@ -1250,9 +1381,14 @@ hyperinsulinemia_by_cell_table <- hyperinsulinemia_by_cell |>
   )
 write_and_print(
   hyperinsulinemia_by_cell_table, "hyperinsulinemia_by_season_sex.csv",
-  "Predicted probability of hyperinsulinemia by season and sex"
+  "Predicted probability of hyperinsulinemia by season and sex",
+  type = "hyper"
 )
+```
 
+**Draft figure caption.** Model-predicted hyperinsulinemia probability by season and sex, with hyperinsulinemia defined as insulin exceeding `HYPERINSULINEMIA_CUTOFF` µIU/mL (default: 40 µIU/mL). Points are maximum-likelihood predictions and bars are 95% CIs, standardized over empirical ACTH and breed distributions and including residual and animal-intercept variability. The dashed horizontal line is the overall observed proportion in the analysis dataset, which is not standardized in the same way as the predictions; right-censored insulin results count as observed hyperinsulinemia under the script’s definition.
+
+```{r hyperinsulinemia-figure}
 hyperinsulinemia_plot <- ggplot(
   hyperinsulinemia_by_cell,
   aes(season, predicted_proportion, color = sex, group = sex)
@@ -1273,13 +1409,7 @@ hyperinsulinemia_plot <- ggplot(
   ) +
   labs(
     title = "Predicted probability of hyperinsulinemia",
-    subtitle = paste0(
-      "Insulin > ", HYPERINSULINEMIA_CUTOFF,
-      "; maximum-likelihood estimates and 95% confidence intervals; ",
-      "dashed line = observed hyperinsulinemia rate (",
-      sprintf("%.1f%%", 100 * observed_hyperinsulinemia_rate), ")"
-    ),
-    x = NULL, y = "Predicted probability", color = "Sex"
+    x = NULL, y = "Predicted hyperinsulinemia (%)", color = "Sex"
   ) +
   publication_theme()
 save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.tiff", width = 8.5)
