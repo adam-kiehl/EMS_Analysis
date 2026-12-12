@@ -333,6 +333,9 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
   }
   sdr <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
   if (!sdr$pdHess) stop(label, ": fixed-parameter Hessian not positive definite")
+  # Capture random-effect conditional modes immediately after sdreport().
+  # Fixed effects must ALWAYS come from the selected optimum, not TMB internal state.
+  full <- obj$env$parList(obj$env$last.par.best)
   gradient <- obj$gr(opt$par)
   H <- solve(sdr$cov.fixed)
   scaled <- max(abs(gradient / sqrt(pmax(diag(H), .Machine$double.eps))))
@@ -343,14 +346,25 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
       "; Newton step=", signif(newton, 4), ")"
     )
   }
-  full <- obj$env$parList(obj$env$last.par.best)
   if (length(full$q) != length(inputs$left_rows) + length(inputs$right_rows)) {
     stop(label, ": latent ACTH count mismatch")
   }
-  beta_y <- as.numeric(full$beta_y)
+  # Extract the fixed coefficients exactly as in the original analysis.
+  # Using full$beta_y from last.par.best here can silently return stale starts.
+  fixed_names <- names(opt$par)
+  iy <- which(fixed_names == "beta_y")
+  ia <- which(fixed_names == "beta_acth")
+  if (length(iy) != ncol(model.matrix(~ season * sex + breed, data)) || length(ia) != 1L) {
+    stop(label, ": unexpected fixed-effect parameter layout")
+  }
+  beta_y <- unname(opt$par[iy])
   names(beta_y) <- colnames(model.matrix(~ season * sex + breed, data))
+  beta_acth <- unname(opt$par[ia])
+  if (all(abs(beta_y[-1L]) < 1e-10)) {
+    warning(label, ": all non-intercept insulin coefficients are effectively zero; inspect the fitted model")
+  }
   list(
-    label = label, beta_y = beta_y, beta_acth = as.numeric(full$beta_acth),
+    label = label, beta_y = beta_y, beta_acth = beta_acth,
     q = full$q, left_rows = inputs$left_rows, right_rows = inputs$right_rows,
     N = nrow(data), J = D$J, objective = opt$objective,
     optimizer_code = opt$convergence, scaled_score = scaled,
