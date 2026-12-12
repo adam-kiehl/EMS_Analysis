@@ -1,0 +1,528 @@
+---
+title: "Sensitivity analysis: treatment of censored insulin and ACTH"
+author: "Adam Kiehl"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: false
+  html_document:
+    toc: false
+knit: |
+  (function(input, encoding) {
+    data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
+    project_dir <- dirname(dirname(normalizePath(data_file, mustWork = TRUE)))
+    output_dir <- file.path(project_dir, "Outputs", "sensitivity_outputs")
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    rmarkdown::render(input, encoding = encoding, output_dir = output_dir)
+  })
+---
+
+# Purpose
+
+Compare standardized predicted median insulin under three treatments of censoring in **both** assays:
+
+1. **Censored:** the original joint TMB censored likelihood, including latent censored ACTH.
+2. **Boundary-imputed:** replace each censored insulin and ACTH value by its reported assay limit and treat it as exact.
+3. **Exact-assay complete-case:** fit only records with exact insulin **and** exact ACTH.
+
+All three fits retain the original joint lognormal random-intercept structure: insulin ~ season * sex + breed + standardized log-ACTH, and log-ACTH ~ season + sex + age. The original exact-ACTH centering and scaling are used for all fits. The same full, covariate-complete population, breed distribution, and marginal season/sex weights are used for all predictions. For the censored fit, censored ACTH values in the prediction population use fitted conditional modes; for the other two fits, censored ACTH values in that population are represented by their assay limits. Thus, the comparison changes ACTH representation as well as fitting treatment, an acknowledged limitation.
+
+These are **averages of conditional predicted medians**, as in the primary analysis, not medians of a mixture distribution. This exploratory analysis reports point estimates only, without formal tests or confidence intervals. The three tables and three TIFF figures are exported to `Outputs/sensitivity_outputs/`, along with a compact fit summary and checkpoints for the two alternative fits. The primary analysis output files are not modified.
+
+# Setup and data
+
+```{r setup, include=FALSE}
+library(TMB)
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+if (!exists("DATA_FILE")) DATA_FILE <- "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
+if (!exists("SEED")) SEED <- 42L
+if (!exists("OPENMP_THREADS")) {
+  cores <- parallel::detectCores(logical = FALSE)
+  OPENMP_THREADS <- if (is.na(cores)) 1L else max(1L, as.integer(cores) - 1L)
+}
+if (!exists("OPT_ITER_MAX")) OPT_ITER_MAX <- 1500L
+if (!exists("OPT_EVAL_MAX")) OPT_EVAL_MAX <- 2500L
+if (!exists("REFIT_ALTERNATIVES")) REFIT_ALTERNATIVES <- FALSE
+if (!exists("REFIT_PRIMARY")) REFIT_PRIMARY <- FALSE
+DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
+PROJECT_DIR <- dirname(dirname(DATA_FILE))
+OUTPUT_DIR <- file.path(PROJECT_DIR, "Outputs", "sensitivity_outputs")
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+out <- function(name) file.path(OUTPUT_DIR, name)
+knitr::opts_knit$set(root.dir = OUTPUT_DIR)
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+set.seed(SEED)
+publication_theme <- function() {
+  theme_classic(base_size = 12) + theme(
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black"),
+    legend.position = "top", legend.title = element_text(face = "bold"),
+    strip.background = element_rect(fill = "grey92", color = NA),
+    strip.text = element_text(face = "bold"),
+    panel.grid.major.y = element_line(color = "grey90", linewidth = .3)
+  )
+}
+method_levels <- c("Censored", "Boundary-imputed", "Exact-assay complete-case")
+method_colors <- c(
+  "Censored" = "#0072B2", "Boundary-imputed" = "#D55E00",
+  "Exact-assay complete-case" = "#009E73"
+)
+save_plot <- function(p, filename, width = 8.5, height = 5.5) {
+  ggsave(out(filename), p,
+    width = width, height = height,
+    units = "in", dpi = 300, bg = "white"
+  )
+  print(p)
+}
+```
+
+```{r data}
+parse_assay <- function(x, nm) {
+  z <- trimws(as.character(x))
+  z <- sub("(\\.[^.]*?)\\.$", "\\1", z)
+  z[z %in% c("", "NA", "N/A", ".")] <- NA_character_
+  left <- !is.na(z) & grepl("<", z, fixed = TRUE)
+  right <- !is.na(z) & grepl(">", z, fixed = TRUE)
+  v <- suppressWarnings(as.numeric(gsub("[<>,[:space:]]", "", z)))
+  if (any(!is.na(z) & (!is.finite(v) | is.na(v)))) stop("Unparseable ", nm, " values")
+  list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
+}
+raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
+req <- c("INSULIN", "Season", "Patient Sex", "Patient Age", "ACTH BASELINE", "AnimalID", "Patient Breed")
+if (!all(req %in% names(raw))) stop("Missing columns: ", paste(setdiff(req, names(raw)), collapse = ", "))
+i <- parse_assay(raw[["INSULIN"]], "INSULIN")
+a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
+dat <- tibble(
+  source_row = seq_len(nrow(raw)), insulin = i$value, insulin_censor = i$censor,
+  acth = a$value, acth_censor = a$censor,
+  season = factor(trimws(raw$Season), levels = c("Spring", "Summer", "Fall", "Winter")),
+  sex = factor(trimws(raw[["Patient Sex"]])),
+  breed = factor(na_if(trimws(as.character(raw[["Patient Breed"]])), "")),
+  age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
+  animal_id = factor(trimws(as.character(raw$AnimalID)))
+) |>
+  filter(
+    is.finite(insulin), insulin > 0, is.finite(acth), acth > 0,
+    is.finite(age), !is.na(season), !is.na(sex), !is.na(breed), !is.na(animal_id)
+  ) |>
+  droplevels() |>
+  mutate(
+    insulin_code = unname(c(left = -1L, none = 0L, right = 1L)[insulin_censor]),
+    acth_code = unname(c(left = -1L, none = 0L, right = 1L)[acth_censor]),
+    animal = as.integer(animal_id) - 1L
+  )
+if (!nrow(dat)) stop("No eligible observations")
+exact_x <- log(dat$acth[dat$acth_censor == "none"])
+LOG_ACTH_CENTER <- mean(exact_x)
+LOG_ACTH_SCALE <- sd(exact_x)
+if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) stop("Invalid exact ACTH scale")
+exact_dat <- dat |> filter(insulin_censor == "none", acth_censor == "none")
+if (!nrow(exact_dat)) stop("No exact insulin/ACTH pairs")
+# Preserve all original factor levels for design-matrix compatibility.
+exact_dat$season <- factor(exact_dat$season, levels = levels(dat$season))
+exact_dat$sex <- factor(exact_dat$sex, levels = levels(dat$sex))
+exact_dat$breed <- factor(exact_dat$breed, levels = levels(dat$breed))
+if (any(table(exact_dat$season) == 0L) || any(table(exact_dat$sex) == 0L) ||
+  any(table(exact_dat$breed) == 0L)) {
+  stop("The exact-assay subset omits a season, sex, or breed level; the same model is not estimable")
+}
+```
+
+# Joint TMB model and fitting
+
+The same C++ likelihood is used for all three fits. For the two alternatives, censor codes are zero and the latent ACTH parameter vector is empty, so all assay values enter as exact lognormal observations. The animal intercepts remain random in both submodels.
+
+```{r compile, results='hide'}
+cpp <- "
+#include <TMB.hpp>
+template<class Type> Type objective_function<Type>::operator() () {
+ DATA_INTEGER(N); DATA_INTEGER(Ky); DATA_INTEGER(Kx); DATA_INTEGER(J);
+ DATA_MATRIX(Xy); DATA_MATRIX(Xx); DATA_IVECTOR(animal);
+ DATA_VECTOR(log_insulin); DATA_IVECTOR(insulin_cens); DATA_VECTOR(log_acth_limit);
+ DATA_IVECTOR(acth_cens); DATA_IVECTOR(cens_pos); DATA_SCALAR(log_acth_center); DATA_SCALAR(log_acth_scale);
+ PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER_VECTOR(beta_x);
+ PARAMETER(log_sigma_y); PARAMETER(log_sigma_x); PARAMETER(log_tau_y); PARAMETER(log_tau_x);
+ PARAMETER_VECTOR(u_y); PARAMETER_VECTOR(u_x); PARAMETER_VECTOR(q);
+ Type sy=exp(log_sigma_y),sx=exp(log_sigma_x),ty=exp(log_tau_y),tx=exp(log_tau_x),nll=0;
+ for(int j=0;j<J;j++){nll-=dnorm(u_y(j),Type(0),ty,true);nll-=dnorm(u_x(j),Type(0),tx,true);}
+ for(int i=0;i<N;i++){
+  Type lx=log_acth_limit(i),jac=0;
+  if(acth_cens(i)==-1){Type d=exp(q(cens_pos(i)));lx-=d;jac=q(cens_pos(i));}
+  if(acth_cens(i)==1){Type d=exp(q(cens_pos(i)));lx+=d;jac=q(cens_pos(i));}
+  Type mux=u_x(animal(i)); for(int k=0;k<Kx;k++) mux+=Xx(i,k)*beta_x(k);
+  nll-=dnorm(lx,mux,sx,true); if(acth_cens(i)!=0)nll-=jac;
+  Type muy=u_y(animal(i))+beta_acth*((lx-log_acth_center)/log_acth_scale);
+  for(int k=0;k<Ky;k++) muy+=Xy(i,k)*beta_y(k);
+  if(insulin_cens(i)==0)nll-=dnorm(log_insulin(i),muy,sy,true);
+  else if(insulin_cens(i)==-1)nll-=log(pnorm(log_insulin(i),muy,sy));
+  else nll-=log(pnorm(-log_insulin(i),-muy,sy));
+ }
+ ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
+ return nll;
+}"
+cpp_path <- out("joint_sensitivity_insulin_acth_tmb.cpp")
+if (!file.exists(cpp_path) || !identical(readLines(cpp_path, warn = FALSE), strsplit(cpp, "\n", fixed = TRUE)[[1L]])) {
+  writeLines(cpp, cpp_path)
+}
+dll_name <- "joint_sensitivity_insulin_acth_tmb"
+dll <- TMB::dynlib(out(dll_name))
+if (!file.exists(dll) || file.info(out("joint_sensitivity_insulin_acth_tmb.cpp"))$mtime > file.info(dll)$mtime) {
+  if (dll_name %in% names(getLoadedDLLs())) dyn.unload(getLoadedDLLs()[[dll_name]][["path"]])
+  log_file <- tempfile(fileext = ".log")
+  compile_expr <- paste0(
+    "TMB::compile(", deparse("joint_sensitivity_insulin_acth_tmb.cpp"),
+    ", flags = ", deparse("-O2"), ")"
+  )
+  status <- system2(file.path(R.home("bin"), "Rscript"),
+    args = c("--vanilla", "-e", shQuote(compile_expr)),
+    stdout = log_file, stderr = log_file
+  )
+  if (!identical(status, 0L)) {
+    details <- paste(readLines(log_file, warn = FALSE), collapse = "\n")
+    stop("TMB compilation failed:\n", details)
+  }
+  unlink(log_file)
+}
+if (!(dll_name %in% names(getLoadedDLLs()))) dyn.load(dll)
+invisible(capture.output(TMB::openmp(OPENMP_THREADS, DLL = dll_name)))
+```
+
+```{r fitting, results='hide'}
+make_inputs <- function(data, censored) {
+  Xy <- model.matrix(~ season * sex + breed, data)
+  Xx <- model.matrix(~ season + sex + age, data)
+  left_rows <- if (censored) which(data$acth_censor == "left") else integer(0)
+  right_rows <- if (censored) which(data$acth_censor == "right") else integer(0)
+  crows <- c(left_rows, right_rows)
+  cpos <- integer(nrow(data))
+  if (length(crows)) cpos[crows] <- seq_along(crows) - 1L
+  animal <- as.integer(factor(data$animal_id)) - 1L
+  D <- list(
+    N = nrow(data), Ky = ncol(Xy), Kx = ncol(Xx),
+    J = length(unique(animal)), Xy = unname(Xy), Xx = unname(Xx),
+    animal = animal, log_insulin = log(data$insulin),
+    insulin_cens = if (censored) data$insulin_code else rep(0L, nrow(data)),
+    log_acth_limit = log(data$acth),
+    acth_cens = if (censored) data$acth_code else rep(0L, nrow(data)),
+    cens_pos = cpos, log_acth_center = LOG_ACTH_CENTER,
+    log_acth_scale = LOG_ACTH_SCALE
+  )
+  P <- list(
+    beta_y = c(
+      median(log(data$insulin[if (censored) data$insulin_censor == "none" else rep(TRUE, nrow(data))])),
+      rep(0, ncol(Xy) - 1L)
+    ),
+    beta_acth = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1L)),
+    log_sigma_y = log(sd(log(data$insulin[if (censored) data$insulin_censor == "none" else rep(TRUE, nrow(data))]))),
+    log_sigma_x = log(LOG_ACTH_SCALE), log_tau_y = log(.25), log_tau_x = log(.25),
+    u_y = rep(0, D$J), u_x = rep(0, D$J), q = rep(log(.25), length(crows))
+  )
+  sig <- list(
+    N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
+    insulin_terms = colnames(Xy), acth_terms = colnames(Xx),
+    breed_levels = levels(dat$breed)
+  )
+  list(D = D, P = P, sig = sig, left_rows = left_rows, right_rows = right_rows)
+}
+# Compare primary analysis rows before reusing its checkpoint. The original
+# checkpoint signature alone does not identify the underlying observation values.
+primary_data_matches <- function(path) {
+  if (!file.exists(path)) {
+    return(FALSE)
+  }
+  old <- tryCatch(fread(path, data.table = FALSE, showProgress = FALSE), error = function(e) NULL)
+  if (is.null(old) || nrow(old) != nrow(dat)) {
+    return(FALSE)
+  }
+  cols <- c(
+    "source_row", "insulin", "insulin_censor", "acth", "acth_censor",
+    "season", "sex", "breed", "age", "animal_id"
+  )
+  if (!all(cols %in% names(old))) {
+    return(FALSE)
+  }
+  all(vapply(cols, function(nm) {
+    isTRUE(all.equal(as.character(old[[nm]]),
+      as.character(dat[[nm]]),
+      check.attributes = FALSE
+    ))
+  }, logical(1)))
+}
+fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, primary = FALSE) {
+  inputs <- make_inputs(data, censored)
+  D <- inputs$D
+  P <- inputs$P
+  obj <- MakeADFun(D, P,
+    random = if (censored) c("u_y", "u_x", "q") else c("u_y", "u_x"),
+    DLL = dll_name, silent = TRUE,
+    inner.control = list(maxit = 2000L, trace = FALSE)
+  )
+  signature <- c(inputs$sig, list(
+    names = names(obj$par),
+    input_md5 = unname(tools::md5sum(DATA_FILE)),
+    fit_label = label
+  ))
+  saved <- if (allow_saved && file.exists(checkpoint)) tryCatch(readRDS(checkpoint), error = function(e) NULL) else NULL
+  # Original primary checkpoint uses this field ordering and content.
+  old_signature <- list(
+    N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx,
+    nq = length(P$q), names = names(obj$par),
+    insulin_terms = colnames(model.matrix(~ season * sex + breed, data)),
+    acth_terms = colnames(model.matrix(~ season + sex + age, data)),
+    breed_levels = levels(dat$breed)
+  )
+  valid <- !is.null(saved) &&
+    identical(saved$signature, if (primary) old_signature else signature) &&
+    length(saved$opt$par) == length(obj$par) &&
+    identical(names(saved$opt$par), names(obj$par))
+  if (valid) {
+    opt <- saved$opt
+    message(label, ": reused compatible checkpoint")
+  } else {
+    message(label, ": fitting ", nrow(data), " observations")
+    run_nlminb <- function(start, reltol = 1e-10, xtol = 1e-10, iterations = OPT_ITER_MAX) {
+      nlminb(start, obj$fn, obj$gr, control = list(
+        iter.max = iterations, eval.max = max(OPT_EVAL_MAX, iterations + 1000L),
+        rel.tol = reltol, x.tol = xtol, abs.tol = 0, step.min = 1e-12, trace = 0
+      ))
+    }
+    a <- run_nlminb(obj$par, reltol = 1e-8, xtol = 1e-8)
+    b <- optim(a$par, obj$fn, obj$gr,
+      method = "BFGS",
+      control = list(maxit = OPT_ITER_MAX, reltol = 1e-11, trace = 0)
+    )
+    c <- run_nlminb(b$par, reltol = 1e-11, xtol = 1e-11, iterations = 3000L)
+    candidates <- list(
+      list(par = a$par, objective = a$objective, convergence = a$convergence),
+      list(par = b$par, objective = b$value, convergence = b$convergence),
+      list(par = c$par, objective = c$objective, convergence = c$convergence)
+    )
+    ok <- which(vapply(candidates, function(z) {
+      is.finite(z$objective) &&
+        all(is.finite(z$par))
+    }, logical(1)))
+    if (!length(ok)) stop(label, ": no finite optimization result")
+    opt <- candidates[[ok[which.min(vapply(candidates[ok], `[[`, numeric(1), "objective"))]]]
+    # Optional damped Newton refinement, mirroring the primary model.
+    s0 <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
+    if (!s0$pdHess) stop(label, ": provisional fixed-parameter Hessian not positive definite")
+    gradient <- obj$gr(opt$par)
+    step <- tryCatch(solve(solve(s0$cov.fixed), gradient), error = function(e) rep(NA_real_, length(gradient)))
+    if (all(is.finite(step))) {
+      alpha <- 1
+      repeat {
+        trial <- opt$par - alpha * step
+        ftrial <- obj$fn(trial)
+        if (is.finite(ftrial) && ftrial <= opt$objective) break
+        alpha <- alpha / 2
+        if (alpha < 1 / 128) {
+          trial <- opt$par
+          break
+        }
+      }
+      d <- run_nlminb(trial, reltol = 1e-12, xtol = 1e-12, iterations = 3000L)
+      if (is.finite(d$objective) && d$objective <= opt$objective + 1e-6) {
+        opt <- list(par = d$par, objective = d$objective, convergence = d$convergence)
+      }
+    }
+    if (!primary) saveRDS(list(opt = opt, signature = signature), checkpoint)
+  }
+  sdr <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
+  if (!sdr$pdHess) stop(label, ": fixed-parameter Hessian not positive definite")
+  gradient <- obj$gr(opt$par)
+  H <- solve(sdr$cov.fixed)
+  scaled <- max(abs(gradient / sqrt(pmax(diag(H), .Machine$double.eps))))
+  newton <- tryCatch(max(abs(solve(H, gradient))), error = function(e) NA_real_)
+  if (!is.finite(newton) || scaled >= .02 || newton >= .01) {
+    warning(
+      label, ": convergence requires review (scaled score=", signif(scaled, 4),
+      "; Newton step=", signif(newton, 4), ")"
+    )
+  }
+  full <- obj$env$parList(obj$env$last.par.best)
+  if (length(full$q) != length(inputs$left_rows) + length(inputs$right_rows)) {
+    stop(label, ": latent ACTH count mismatch")
+  }
+  beta_y <- as.numeric(full$beta_y)
+  names(beta_y) <- colnames(model.matrix(~ season * sex + breed, data))
+  list(
+    label = label, beta_y = beta_y, beta_acth = as.numeric(full$beta_acth),
+    q = full$q, left_rows = inputs$left_rows, right_rows = inputs$right_rows,
+    N = nrow(data), J = D$J, objective = opt$objective,
+    optimizer_code = opt$convergence, scaled_score = scaled,
+    max_newton_step = newton, pd_hessian = sdr$pdHess,
+    checkpoint_reused = valid
+  )
+}
+primary_dir <- file.path(PROJECT_DIR, "Outputs", "analysis_outputs_tmb_acth_age_breed")
+primary_checkpoint <- file.path(primary_dir, "tmb_fit.rds")
+primary_compatible <- primary_data_matches(file.path(primary_dir, "analysis_dataset.csv"))
+primary <- fit_one("Censored", dat, TRUE,
+  if (!REFIT_PRIMARY && primary_compatible) primary_checkpoint else out("sensitivity_primary_fit.rds"),
+  allow_saved = !REFIT_PRIMARY, primary = !REFIT_PRIMARY && primary_compatible
+)
+# In the event the primary fit was not reusable, save a local checkpoint after fitting.
+# The alternative models use the original full cohort or exact-assay subset.
+boundary <- fit_one("Boundary-imputed", dat, FALSE,
+  out("boundary_imputed_fit.rds"),
+  allow_saved = !REFIT_ALTERNATIVES
+)
+complete <- fit_one("Exact-assay complete-case", exact_dat, FALSE,
+  out("exact_assay_complete_case_fit.rds"),
+  allow_saved = !REFIT_ALTERNATIVES
+)
+fits <- list(primary, boundary, complete)
+fit_summary <- bind_rows(lapply(fits, function(f) {
+  data.frame(
+    Method = f$label, Observations = f$N, Animals = f$J,
+    Objective = f$objective, Optimizer_code = f$optimizer_code,
+    Max_scaled_score = f$scaled_score, Max_Newton_step = f$max_newton_step,
+    Positive_definite_Hessian = f$pd_hessian, Checkpoint_reused = f$checkpoint_reused
+  )
+}))
+write.csv(fit_summary, out("fit_summary.csv"), row.names = FALSE)
+```
+
+# Common-population standardized predictions
+
+For each season-by-sex cell, we average `exp(linear predictor)` over the empirical **joint** ACTH and breed distribution of the full analysis cohort. Sex-only and season-only predictions then average cell estimates using the **full-cohort** season and sex proportions, respectively. All random intercepts are set to zero, matching the primary predicted-median estimand.
+
+```{r predictions}
+cell_grid <- expand.grid(
+  season = levels(dat$season), sex = levels(dat$sex),
+  KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE
+) |>
+  mutate(
+    season = factor(season, levels = levels(dat$season)),
+    sex = factor(sex, levels = levels(dat$sex)),
+    breed = factor(levels(dat$breed)[1L], levels = levels(dat$breed))
+  )
+cell_design <- model.matrix(~ season * sex + breed, cell_grid)
+# The breed main effect is included separately in the common-population average.
+breed_design <- model.matrix(~breed, data = data.frame(breed = dat$breed))
+all_design <- model.matrix(~ season * sex + breed, dat)
+breed_cols <- grep("^breed", colnames(all_design))
+season_weights <- prop.table(table(dat$season))
+sex_weights <- prop.table(table(dat$sex))
+latent_primary <- log(dat$acth)
+if (length(primary$left_rows)) {
+  latent_primary[primary$left_rows] <- latent_primary[primary$left_rows] -
+    exp(primary$q[seq_along(primary$left_rows)])
+}
+if (length(primary$right_rows)) {
+  idx <- length(primary$left_rows) + seq_along(primary$right_rows)
+  latent_primary[primary$right_rows] <- latent_primary[primary$right_rows] + exp(primary$q[idx])
+}
+get_cell_predictions <- function(fit, log_acth) {
+  if (!identical(names(fit$beta_y), colnames(cell_design))) {
+    stop(fit$label, ": insulin design columns do not match the common reference")
+  }
+  baseline <- as.vector(cell_design %*% fit$beta_y)
+  breed_effect <- if (length(breed_cols)) {
+    as.vector(breed_design[, colnames(all_design)[breed_cols], drop = FALSE] %*%
+      fit$beta_y[breed_cols])
+  } else {
+    rep(0, nrow(dat))
+  }
+  z <- (log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE
+  multiplier <- mean(exp(fit$beta_acth * z + breed_effect))
+  cell_grid |>
+    transmute(
+      Season = as.character(season), Sex = as.character(sex),
+      Method = fit$label, Predicted_median = exp(baseline) * multiplier
+    )
+}
+cell_long <- bind_rows(
+  get_cell_predictions(primary, latent_primary),
+  get_cell_predictions(boundary, log(dat$acth)),
+  get_cell_predictions(complete, log(dat$acth))
+) |>
+  mutate(
+    Season = factor(Season, levels = levels(dat$season)),
+    Sex = factor(Sex, levels = levels(dat$sex)),
+    Method = factor(Method, levels = method_levels)
+  )
+season_long <- cell_long |>
+  mutate(weight = as.numeric(sex_weights[as.character(Sex)])) |>
+  group_by(Season, Method) |>
+  summarise(Predicted_median = sum(weight * Predicted_median), .groups = "drop")
+sex_long <- cell_long |>
+  mutate(weight = as.numeric(season_weights[as.character(Season)])) |>
+  group_by(Sex, Method) |>
+  summarise(Predicted_median = sum(weight * Predicted_median), .groups = "drop")
+make_wide <- function(x, keys, filename) {
+  wide <- x |>
+    mutate(Method = as.character(Method)) |>
+    pivot_wider(id_cols = all_of(keys), names_from = Method, values_from = Predicted_median) |>
+    select(all_of(keys), all_of(method_levels))
+  write.csv(wide, out(filename), row.names = FALSE)
+  print(kable(wide |> mutate(across(where(is.numeric), ~ round(.x, 1))), booktabs = TRUE))
+  invisible(wide)
+}
+```
+
+# Results
+
+## Predicted median insulin by season
+
+```{r season-table}
+season_table <- make_wide(season_long, "Season", "sensitivity_by_season.csv")
+```
+
+```{r season-plot}
+season_plot <- ggplot(
+  season_long,
+  aes(Season, Predicted_median, color = Method, group = Method)
+) +
+  geom_point(position = position_dodge(width = .55), size = 2.8) +
+  scale_color_manual(values = method_colors) +
+  labs(x = NULL, y = "Predicted median insulin (µIU/mL)", color = "Method") +
+  publication_theme()
+save_plot(season_plot, "sensitivity_by_season.tiff")
+```
+
+## Predicted median insulin by sex
+
+```{r sex-table}
+sex_table <- make_wide(sex_long, "Sex", "sensitivity_by_sex.csv")
+```
+
+```{r sex-plot}
+sex_plot <- ggplot(
+  sex_long,
+  aes(Sex, Predicted_median, color = Method, group = Method)
+) +
+  geom_point(position = position_dodge(width = .55), size = 2.8) +
+  scale_color_manual(values = method_colors) +
+  coord_flip() +
+  labs(x = NULL, y = "Predicted median insulin (µIU/mL)", color = "Method") +
+  publication_theme()
+save_plot(sex_plot, "sensitivity_by_sex.tiff")
+```
+
+## Predicted median insulin by season and sex
+
+```{r cell-table}
+cell_table <- make_wide(cell_long, c("Season", "Sex"), "sensitivity_by_season_sex.csv")
+```
+
+```{r cell-plot}
+cell_plot <- ggplot(
+  cell_long,
+  aes(Season, Predicted_median, color = Method, group = Method)
+) +
+  geom_point(position = position_dodge(width = .55), size = 2.5) +
+  facet_wrap(~Sex, ncol = 2) +
+  scale_color_manual(values = method_colors) +
+  labs(x = NULL, y = "Predicted median insulin (µIU/mL)", color = "Method") +
+  publication_theme()
+save_plot(cell_plot, "sensitivity_by_season_sex.tiff", width = 10, height = 7)
+```
+
+# Interpretation
+
+Compare magnitudes, category ordering, and persistence of the winter association across approaches. Agreement is evidence of insensitivity to these particular alternative handling choices, **not** proof that boundary imputation or deleting censored observations is unbiased. The complete-case model uses fewer observations and potentially fewer animals. The censored fit uses conditional modes for censored ACTH in standardization; the other fits use assay boundaries, even for reference observations excluded from complete-case fitting. This is an informal sensitivity analysis, not a formal model comparison.
