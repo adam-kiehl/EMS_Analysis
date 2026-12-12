@@ -585,7 +585,6 @@ sex_plot <- ggplot(
 ) +
   geom_point(position = position_dodge(width = .55), size = 2.8) +
   scale_color_manual(values = method_colors) +
-  coord_flip() +
   labs(x = NULL, y = "Predicted median insulin (µIU/mL)", color = "Method") +
   publication_theme()
 save_plot(sex_plot, "sensitivity_by_sex.tiff")
