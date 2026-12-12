@@ -269,7 +269,13 @@ The following section constructs the existing insulin and ACTH design matrices a
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
 Xy <- model.matrix(~ season * sex + breed, dat)
-Xx <- model.matrix(~ season + sex + age, dat)
+# Center and standardize age for numerical conditioning; no observations change.
+AGE_MEAN <- mean(dat$age)
+AGE_SD <- sd(dat$age)
+if (!is.finite(AGE_SD) || AGE_SD <= 0) stop("Age has zero or invalid standard deviation.")
+dat$age_scaled <- (dat$age - AGE_MEAN) / AGE_SD
+message(sprintf("ACTH age standardization: mean = %.6f; SD = %.6f years", AGE_MEAN, AGE_SD))
+Xx <- model.matrix(~ season + sex + age_scaled, dat)
 left_rows <- which(dat$acth_censor == "left")
 right_rows <- which(dat$acth_censor == "right")
 crows <- c(left_rows, right_rows)
@@ -363,14 +369,13 @@ invisible(capture.output(
 
 # Fit and validate the model
 
-The staged optimization, Hessian checks, and convergence gates below are retained without modification. The accompanying tables are **internal numerical diagnostics**, not proposed manuscript exhibits. Their exported CSVs retain their original structure and full precision.
+Age is standardized in the ACTH design matrix for numerical conditioning. The TMB marginal likelihood is optimized with BFGS followed by up to five damped Newton updates. The Hessian is recalculated after accepted updates, and backtracking prevents objective increases. The model, Laplace approximation, and convergence thresholds are unchanged.
 
-**Internal diagnostic table: Largest information-scaled fixed-parameter scores.** The ten parameters with the largest absolute information-scaled scores are shown, together with their estimates, raw gradients, and Newton steps. Parameter identifiers correspond to the TMB model matrices; these are numerical convergence checks, not inferential effect estimates.
+**Internal diagnostic table: Largest information-scaled fixed-parameter scores.** The ten largest absolute information-scaled scores, with parameter estimates, raw gradients, and Newton steps.
 
-**Internal diagnostic table: Model convergence summary.** Reports optimizer status, objective value, gradient and scaled-score magnitudes, Newton-step magnitude, Hessian status, and the prespecified convergence classification. This table is retained for internal assessment only.
+**Internal diagnostic table: Final model convergence summary.** The final objective, optimizer status, gradient and Newton-step diagnostics, Hessian status, and convergence classification.
 
 ```{r fit}
-`%||%` <- function(x, y) if (is.null(x)) y else x
 obj <- MakeADFun(
   D, P,
   random = c("u_y", "u_x", "q"),
@@ -382,115 +387,150 @@ FIT_RDS <- out("tmb_fit.rds")
 sig <- list(
   N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
   names = names(obj$par), insulin_terms = colnames(Xy),
-  acth_terms = colnames(Xx), breed_levels = levels(dat$breed)
+  acth_terms = colnames(Xx), age_standardization = c(AGE_MEAN, AGE_SD),
+  breed_levels = levels(dat$breed)
 )
 saved <- if (!REFIT_MODEL && file.exists(FIT_RDS)) readRDS(FIT_RDS) else NULL
 checkpoint_ok <- !is.null(saved) && identical(saved$signature, sig) &&
   length(saved$opt$par) == length(obj$par) && identical(names(saved$opt$par), names(obj$par))
 start <- if (checkpoint_ok) saved$opt$par else obj$par
 if (!checkpoint_ok && file.exists(FIT_RDS)) message("Ignoring incompatible checkpoint and refitting.")
+# Labels for vector-valued fixed effects in the final diagnostic table.
+parameter_labels <- names(obj$par)
+parameter_labels[parameter_labels == "beta_y"] <- paste0("beta_y:", colnames(Xy))
+parameter_labels[parameter_labels == "beta_x"] <- paste0("beta_x:", colnames(Xx))
 
-run_nlminb <- function(start, reltol = 1e-10, xtol = 1e-10, iterations = OPT_ITER_MAX) {
-  nlminb(start, obj$fn, obj$gr, control = list(
-    iter.max = iterations, eval.max = max(OPT_EVAL_MAX, iterations + 1000L),
-    rel.tol = reltol, x.tol = xtol, abs.tol = 0, step.min = 1e-12, trace = 0
-  ))
+run_bfgs <- function(initial, reltol, iterations) {
+  result <- optim(
+    par = initial, fn = obj$fn, gr = obj$gr, method = "BFGS",
+    control = list(maxit = iterations, reltol = reltol, trace = 0)
+  )
+  list(
+    par = result$par, objective = result$value,
+    convergence = result$convergence,
+    message = if (is.null(result$message)) "" else result$message
+  )
 }
 
-# Three complementary outer-optimization stages.
-opt1 <- run_nlminb(start, reltol = 1e-8, xtol = 1e-8)
-g1 <- obj$gr(opt1$par)
-message(sprintf(
-  "nlminb stage: objective %.3f; max |gradient| %.6g; code %d",
-  opt1$objective, max(abs(g1)), opt1$convergence
-))
-opt2 <- optim(opt1$par, obj$fn, obj$gr,
-  method = "BFGS",
-  control = list(maxit = OPT_ITER_MAX, reltol = 1e-11, trace = 0, REPORT = 10)
-)
-g2 <- obj$gr(opt2$par)
-message(sprintf(
-  "BFGS stage: objective %.3f; max |gradient| %.6g; code %d",
-  opt2$value, max(abs(g2)), opt2$convergence
-))
-opt3 <- run_nlminb(opt2$par, reltol = 1e-11, xtol = 1e-11, iterations = 3000L)
-g3 <- obj$gr(opt3$par)
-message(sprintf(
-  "polish stage: objective %.3f; max |gradient| %.6g; code %d",
-  opt3$objective, max(abs(g3)), opt3$convergence
-))
+# Stage 1: BFGS approaches the marginal-likelihood optimum.
+opt1 <- run_bfgs(start, reltol = 1e-8, iterations = OPT_ITER_MAX)
+if (!is.finite(opt1$objective) || any(!is.finite(opt1$par))) {
+  stop("BFGS returned a non-finite objective or parameter.")
+}
 
-# Use the lowest finite objective as the provisional solution.
-candidates <- list(
-  list(
-    par = opt1$par, objective = opt1$objective, gradient = g1, convergence = opt1$convergence,
-    message = paste("nlminb:", opt1$message), iterations = opt1$iterations
-  ),
-  list(
-    par = opt2$par, objective = opt2$value, gradient = g2, convergence = opt2$convergence,
-    message = paste("BFGS:", opt2$message %||% "completed"), iterations = unname(opt2$counts[1])
-  ),
-  list(
-    par = opt3$par, objective = opt3$objective, gradient = g3, convergence = opt3$convergence,
-    message = paste("polish:", opt3$message), iterations = opt3$iterations
+# Stage 2: up to five damped Newton updates, using the Hessian of the
+# TMB marginal objective. Re-evaluate curvature after each accepted update.
+newton_par <- opt1$par
+newton_status <- "Maximum Newton iterations reached"
+for (iter in seq_len(5L)) {
+  current_obj <- obj$fn(newton_par)
+  current_grad <- obj$gr(newton_par)
+  curvature <- tryCatch(
+    sdreport(obj, par.fixed = newton_par, bias.correct = FALSE),
+    error = function(e) NULL
   )
-)
-finite <- which(vapply(candidates, function(x) is.finite(x$objective) && all(is.finite(x$gradient)), logical(1)))
-if (!length(finite)) stop("All optimization stages returned non-finite results.")
-best <- finite[which.min(vapply(candidates[finite], function(x) x$objective, numeric(1)))]
-provisional <- candidates[[best]]
-
-# Calculate curvature and take one damped Newton update. This specifically targets the
-# small residual score that PORT/BFGS were unable to reduce in the large-data likelihood.
-sdr0 <- sdreport(obj, par.fixed = provisional$par, bias.correct = FALSE)
-if (!sdr0$pdHess) stop("The provisional fixed-parameter Hessian is not positive definite.")
-H0 <- solve(sdr0$cov.fixed)
-step0 <- tryCatch(solve(H0, provisional$gradient), error = function(e) rep(NA_real_, length(provisional$par)))
-if (all(is.finite(step0))) {
-  # Backtracking prevents a full Newton step from increasing the objective.
+  if (is.null(curvature) || !isTRUE(curvature$pdHess)) {
+    newton_status <- "Newton refinement stopped: Hessian unavailable or not positive definite"
+    break
+  }
+  H_iter <- tryCatch(solve(curvature$cov.fixed), error = function(e) NULL)
+  if (is.null(H_iter) || any(!is.finite(H_iter))) {
+    newton_status <- "Newton refinement stopped: invalid Hessian"
+    break
+  }
+  direction <- tryCatch(solve(H_iter, current_grad), error = function(e) NULL)
+  if (is.null(direction) || any(!is.finite(direction))) {
+    newton_status <- "Newton refinement stopped: Newton direction unavailable"
+    break
+  }
+  scaled_iter <- current_grad / sqrt(pmax(diag(H_iter), .Machine$double.eps))
+  max_scaled_iter <- max(abs(scaled_iter))
+  max_step_iter <- max(abs(direction))
+  if (max_scaled_iter < 0.01 && max_step_iter < 0.001) {
+    newton_status <- "Strict convergence achieved"
+    break
+  }
+  # Backtrack until the negative log-likelihood strictly decreases.
   alpha <- 1
-  base_obj <- provisional$objective
-  repeat {
-    trial <- provisional$par - step0 * alpha
-    trial_obj <- obj$fn(trial)
-    if (is.finite(trial_obj) && trial_obj <= base_obj) break
-    alpha <- alpha / 2
-    if (alpha < 1 / 128) {
-      trial <- provisional$par
-      trial_obj <- base_obj
+  accepted <- FALSE
+  while (alpha >= 1 / 128) {
+    trial <- newton_par - alpha * direction
+    trial_obj <- tryCatch(suppressWarnings(obj$fn(trial)), error = function(e) NA_real_)
+    if (is.finite(trial_obj) && trial_obj < current_obj) {
+      accepted <- TRUE
       break
     }
+    alpha <- alpha / 2
   }
-  opt4 <- run_nlminb(trial, reltol = 1e-12, xtol = 1e-12, iterations = 3000L)
-  g4 <- obj$gr(opt4$par)
-  message(sprintf(
-    "Newton-start refinement: objective %.3f; max |gradient| %.6g; code %d",
-    opt4$objective, max(abs(g4)), opt4$convergence
-  ))
-  if (is.finite(opt4$objective) && opt4$objective <= provisional$objective + 1e-6) {
-    candidates[[4]] <- list(
-      par = opt4$par, objective = opt4$objective, gradient = g4,
-      convergence = opt4$convergence, message = paste("Newton refinement:", opt4$message),
-      iterations = opt4$iterations
-    )
+  if (!accepted) {
+    newton_status <- "Newton refinement stopped: backtracking found no improving step"
+    break
+  }
+  newton_par <- trial
+}
+newton_iterations <- iter
+# The last accepted update may satisfy strict convergence after the loop ends.
+if (newton_status == "Maximum Newton iterations reached") {
+  final_curvature <- tryCatch(
+    sdreport(obj, par.fixed = newton_par, bias.correct = FALSE),
+    error = function(e) NULL
+  )
+  if (!is.null(final_curvature) && isTRUE(final_curvature$pdHess)) {
+    final_H <- tryCatch(solve(final_curvature$cov.fixed), error = function(e) NULL)
+    if (!is.null(final_H)) {
+      final_g <- obj$gr(newton_par)
+      final_step <- tryCatch(solve(final_H, final_g), error = function(e) NULL)
+      if (!is.null(final_step) &&
+        max(abs(final_g / sqrt(pmax(diag(final_H), .Machine$double.eps)))) < 0.01 &&
+        max(abs(final_step)) < 0.001) {
+        newton_status <- "Strict convergence achieved"
+      }
+    }
   }
 }
-finite <- which(vapply(candidates, function(x) is.finite(x$objective) && all(is.finite(x$gradient)), logical(1)))
-best <- finite[which.min(vapply(candidates[finite], function(x) x$objective, numeric(1)))]
-opt <- candidates[[best]]
+opt2 <- list(
+  par = newton_par, objective = obj$fn(newton_par),
+  convergence = if (newton_status == "Strict convergence achieved") 0L else 1L,
+  message = newton_status, iterations = newton_iterations
+)
+# Select the better of the two stages, retaining the full Newton result.
+selected_pass <- if (opt2$objective <= opt1$objective) 2L else 1L
+selected <- if (selected_pass == 2L) opt2 else opt1
+opt <- list(
+  par = selected$par, objective = selected$objective,
+  gradient = obj$gr(selected$par), convergence = selected$convergence,
+  message = if (selected_pass == 2L) {
+    paste0("Newton refinement: ", selected$message)
+  } else {
+    paste0("BFGS: ", selected$message)
+  },
+  iterations = selected$iterations
+)
 grad <- opt$gradient
-message("Selected optimization stage: ", opt$message)
-
-sdr <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
-if (!sdr$pdHess) stop("Non-positive-definite Hessian; inference is blocked.")
+objective_improvement <- opt1$objective - opt2$objective
+max_parameter_change <- max(abs(opt2$par - opt1$par))
+# Always write stage diagnostics before attempting Hessian-based inference.
+sdr <- tryCatch(
+  sdreport(obj, par.fixed = opt$par, bias.correct = FALSE),
+  error = function(e) {
+    message("sdreport failed: ", conditionMessage(e))
+    NULL
+  }
+)
+if (is.null(sdr) || !isTRUE(sdr$pdHess)) {
+  failure_summary <- data.frame(
+    optimizer_code = opt$convergence, message = opt$message,
+    objective = opt$objective, max_abs_raw_gradient = max(abs(grad)),
+    pd_hessian = FALSE, convergence_class = "failed"
+  )
+  print(knitr::kable(failure_summary, booktabs = TRUE))
+  write.csv(failure_summary, out("model_diagnostics.csv"), row.names = FALSE)
+  stop("Non-positive-definite or unavailable Hessian; inference is blocked.")
+}
 H <- solve(sdr$cov.fixed)
 scaled_score <- grad / sqrt(pmax(diag(H), .Machine$double.eps))
 newton_step <- tryCatch(solve(H, grad), error = function(e) rep(NA_real_, length(grad)))
 
-# Label duplicate TMB vector names with their actual model-matrix columns.
-parameter_labels <- names(opt$par)
-parameter_labels[which(parameter_labels == "beta_y")] <- paste0("beta_y:", colnames(Xy))
-parameter_labels[which(parameter_labels == "beta_x")] <- paste0("beta_x:", colnames(Xx))
 worst <- order(abs(scaled_score), decreasing = TRUE)[seq_len(min(10, length(grad)))]
 gradient_table <- data.frame(
   parameter = parameter_labels[worst], estimate = opt$par[worst], raw_gradient = grad[worst],
@@ -507,11 +547,14 @@ print(kable(gradient_display, booktabs = TRUE))
 
 max_scaled <- max(abs(scaled_score))
 max_step <- max(abs(newton_step), na.rm = TRUE)
-# Pragmatic prespecified gates for this >200,000-row likelihood. The earlier fit had
-# 0.0153 and 0.00628, so it was close but is still explicitly flagged as approximate.
+# Retain the existing strict and pragmatic convergence gates for comparison.
 convergence_class <- if (max_scaled < 0.01 && max_step < 0.001) "strict" else if (max_scaled < 0.02 && max_step < 0.01) "pragmatic" else "failed"
 diag_table <- data.frame(
-  optimizer_code = opt$convergence, message = opt$message, objective = opt$objective,
+  selected_pass = selected_pass, optimizer_code = opt$convergence,
+  message = opt$message, objective = opt$objective,
+  initial_objective = opt1$objective, refinement_objective = opt2$objective,
+  objective_improvement = objective_improvement,
+  max_abs_parameter_change_between_passes = max_parameter_change,
   iterations = opt$iterations, max_abs_raw_gradient = max(abs(grad)),
   max_abs_scaled_score = max_scaled, max_abs_newton_step = max_step,
   pd_hessian = sdr$pdHess, convergence_class = convergence_class
@@ -519,13 +562,16 @@ diag_table <- data.frame(
 # Vertical presentation avoids an excessively wide internal diagnostics table.
 diagnostic_display <- data.frame(
   Diagnostic = c(
-    "Optimizer code", "Optimizer message", "Objective", "Iterations",
+    "Selected pass", "Optimizer code", "Optimizer message", "Objective",
+    "Initial minus refinement objective", "Maximum parameter change between passes", "Iterations / Newton updates",
     "Maximum absolute raw gradient", "Maximum absolute scaled score",
     "Maximum absolute Newton step", "Positive-definite Hessian", "Convergence classification"
   ),
   Value = c(
-    as.character(opt$convergence), opt$message, sprintf("%.6f", opt$objective),
-    as.character(opt$iterations), sprintf("%.3e", max(abs(grad))),
+    as.character(selected_pass), as.character(opt$convergence), opt$message,
+    sprintf("%.8f", opt$objective), sprintf("%.6g", objective_improvement),
+    sprintf("%.3e", max_parameter_change), as.character(opt$iterations),
+    sprintf("%.3e", max(abs(grad))),
     sprintf("%.3e", max_scaled), sprintf("%.3e", max_step),
     if (sdr$pdHess) "Yes" else "No", convergence_class
   )

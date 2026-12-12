@@ -25,7 +25,7 @@ Compare standardized predicted median insulin under three treatments of censorin
 2. **Boundary-imputed:** replace each censored insulin and ACTH value by its reported assay limit and treat it as exact.
 3. **Exact-assay complete-case:** fit only records with exact insulin **and** exact ACTH.
 
-All three fits retain the original joint lognormal random-intercept structure: insulin ~ season * sex + breed + standardized log-ACTH, and log-ACTH ~ season + sex + age. The original exact-ACTH centering and scaling are used for all fits. The same full, covariate-complete population, breed distribution, and marginal season/sex weights are used for all predictions. For the censored fit, censored ACTH values in the prediction population use fitted conditional modes; for the other two fits, censored ACTH values in that population are represented by their assay limits. Thus, the comparison changes ACTH representation as well as fitting treatment, an acknowledged limitation.
+All three fits retain the original joint lognormal random-intercept structure: insulin ~ season * sex + breed + standardized log-ACTH, and log-ACTH ~ season + sex + standardized age. The original exact-ACTH centering and scaling are used for all fits. The same full, covariate-complete population, breed distribution, and marginal season/sex weights are used for all predictions. For the censored fit, censored ACTH values in the prediction population use fitted conditional modes; for the other two fits, censored ACTH values in that population are represented by their assay limits. Thus, the comparison changes ACTH representation as well as fitting treatment, an acknowledged limitation.
 
 These are **averages of conditional predicted medians**, as in the primary analysis, not medians of a mixture distribution. This exploratory analysis reports point estimates only, without formal tests or confidence intervals. The three tables and three TIFF figures are exported to `Outputs/sensitivity_outputs/`, along with a compact fit summary and checkpoints for the two alternative fits. The primary analysis output files are not modified.
 
@@ -45,7 +45,6 @@ if (!exists("OPENMP_THREADS")) {
   OPENMP_THREADS <- if (is.na(cores)) 1L else max(1L, as.integer(cores) - 1L)
 }
 if (!exists("OPT_ITER_MAX")) OPT_ITER_MAX <- 1500L
-if (!exists("OPT_EVAL_MAX")) OPT_EVAL_MAX <- 2500L
 if (!exists("REFIT_ALTERNATIVES")) REFIT_ALTERNATIVES <- FALSE
 if (!exists("REFIT_PRIMARY")) REFIT_PRIMARY <- FALSE
 DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
@@ -120,6 +119,10 @@ exact_x <- log(dat$acth[dat$acth_censor == "none"])
 LOG_ACTH_CENTER <- mean(exact_x)
 LOG_ACTH_SCALE <- sd(exact_x)
 if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) stop("Invalid exact ACTH scale")
+AGE_MEAN <- mean(dat$age)
+AGE_SD <- sd(dat$age)
+if (!is.finite(AGE_SD) || AGE_SD <= 0) stop("Age has zero or invalid standard deviation.")
+dat$age_scaled <- (dat$age - AGE_MEAN) / AGE_SD
 exact_dat <- dat |> filter(insulin_censor == "none", acth_censor == "none")
 if (!nrow(exact_dat)) stop("No exact insulin/ACTH pairs")
 # Preserve all original factor levels for design-matrix compatibility.
@@ -194,7 +197,7 @@ invisible(capture.output(TMB::openmp(OPENMP_THREADS, DLL = dll_name)))
 ```{r fitting, results='hide'}
 make_inputs <- function(data, censored) {
   Xy <- model.matrix(~ season * sex + breed, data)
-  Xx <- model.matrix(~ season + sex + age, data)
+  Xx <- model.matrix(~ season + sex + age_scaled, data)
   left_rows <- if (censored) which(data$acth_censor == "left") else integer(0)
   right_rows <- if (censored) which(data$acth_censor == "right") else integer(0)
   crows <- c(left_rows, right_rows)
@@ -224,11 +227,12 @@ make_inputs <- function(data, censored) {
   sig <- list(
     N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
     insulin_terms = colnames(Xy), acth_terms = colnames(Xx),
-    breed_levels = levels(dat$breed)
+    breed_levels = levels(dat$breed),
+    age_standardization = c(AGE_MEAN, AGE_SD)
   )
   list(D = D, P = P, sig = sig, left_rows = left_rows, right_rows = right_rows)
 }
-# Compare primary analysis rows before reusing its checkpoint. The original
+# Compare primary analysis rows before reusing its checkpoint. The
 # checkpoint signature alone does not identify the underlying observation values.
 primary_data_matches <- function(path) {
   if (!file.exists(path)) {
@@ -267,69 +271,120 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
     fit_label = label
   ))
   saved <- if (allow_saved && file.exists(checkpoint)) tryCatch(readRDS(checkpoint), error = function(e) NULL) else NULL
-  # Original primary checkpoint uses this field ordering and content.
-  old_signature <- list(
+  # Match the updated primary checkpoint signature exactly, including age scaling.
+  primary_signature <- list(
     N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx,
     nq = length(P$q), names = names(obj$par),
     insulin_terms = colnames(model.matrix(~ season * sex + breed, data)),
-    acth_terms = colnames(model.matrix(~ season + sex + age, data)),
+    acth_terms = colnames(model.matrix(~ season + sex + age_scaled, data)),
+    age_standardization = c(AGE_MEAN, AGE_SD),
     breed_levels = levels(dat$breed)
   )
   valid <- !is.null(saved) &&
-    identical(saved$signature, if (primary) old_signature else signature) &&
+    identical(saved$signature, if (primary) primary_signature else signature) &&
     length(saved$opt$par) == length(obj$par) &&
     identical(names(saved$opt$par), names(obj$par))
+  if (primary && !valid) {
+    stop(label, ": updated primary checkpoint missing or incompatible. Run the primary analysis first; do not refit it in the sensitivity analysis.")
+  }
   if (valid) {
     opt <- saved$opt
     message(label, ": reused compatible checkpoint")
   } else {
     message(label, ": fitting ", nrow(data), " observations")
-    run_nlminb <- function(start, reltol = 1e-10, xtol = 1e-10, iterations = OPT_ITER_MAX) {
-      nlminb(start, obj$fn, obj$gr, control = list(
-        iter.max = iterations, eval.max = max(OPT_EVAL_MAX, iterations + 1000L),
-        rel.tol = reltol, x.tol = xtol, abs.tol = 0, step.min = 1e-12, trace = 0
-      ))
+    # Match the primary analysis: BFGS followed by at most five damped
+    # Newton updates, with fresh marginal curvature and backtracking.
+    bfgs <- optim(
+      par = obj$par, fn = obj$fn, gr = obj$gr, method = "BFGS",
+      control = list(maxit = OPT_ITER_MAX, reltol = 1e-8, trace = 0)
+    )
+    opt1 <- list(
+      par = bfgs$par, objective = bfgs$value,
+      convergence = bfgs$convergence,
+      message = if (is.null(bfgs$message)) "" else bfgs$message
+    )
+    if (!is.finite(opt1$objective) || any(!is.finite(opt1$par))) {
+      stop(label, ": BFGS returned a non-finite objective or parameter")
     }
-    a <- run_nlminb(obj$par, reltol = 1e-8, xtol = 1e-8)
-    b <- optim(a$par, obj$fn, obj$gr,
-      method = "BFGS",
-      control = list(maxit = OPT_ITER_MAX, reltol = 1e-11, trace = 0)
-    )
-    c <- run_nlminb(b$par, reltol = 1e-11, xtol = 1e-11, iterations = 3000L)
-    candidates <- list(
-      list(par = a$par, objective = a$objective, convergence = a$convergence),
-      list(par = b$par, objective = b$value, convergence = b$convergence),
-      list(par = c$par, objective = c$objective, convergence = c$convergence)
-    )
-    ok <- which(vapply(candidates, function(z) {
-      is.finite(z$objective) &&
-        all(is.finite(z$par))
-    }, logical(1)))
-    if (!length(ok)) stop(label, ": no finite optimization result")
-    opt <- candidates[[ok[which.min(vapply(candidates[ok], `[[`, numeric(1), "objective"))]]]
-    # Optional damped Newton refinement, mirroring the primary model.
-    s0 <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
-    if (!s0$pdHess) stop(label, ": provisional fixed-parameter Hessian not positive definite")
-    gradient <- obj$gr(opt$par)
-    step <- tryCatch(solve(solve(s0$cov.fixed), gradient), error = function(e) rep(NA_real_, length(gradient)))
-    if (all(is.finite(step))) {
+    newton_par <- opt1$par
+    newton_status <- "Maximum Newton iterations reached"
+    for (iter in seq_len(5L)) {
+      current_obj <- obj$fn(newton_par)
+      current_grad <- obj$gr(newton_par)
+      curvature <- tryCatch(
+        sdreport(obj, par.fixed = newton_par, bias.correct = FALSE),
+        error = function(e) NULL
+      )
+      if (is.null(curvature) || !isTRUE(curvature$pdHess)) {
+        newton_status <- "Newton refinement stopped: Hessian unavailable or not positive definite"
+        break
+      }
+      H_iter <- tryCatch(solve(curvature$cov.fixed), error = function(e) NULL)
+      if (is.null(H_iter) || any(!is.finite(H_iter))) {
+        newton_status <- "Newton refinement stopped: invalid Hessian"
+        break
+      }
+      direction <- tryCatch(solve(H_iter, current_grad), error = function(e) NULL)
+      if (is.null(direction) || any(!is.finite(direction))) {
+        newton_status <- "Newton refinement stopped: Newton direction unavailable"
+        break
+      }
+      scaled_iter <- current_grad / sqrt(pmax(diag(H_iter), .Machine$double.eps))
+      if (max(abs(scaled_iter)) < 0.01 && max(abs(direction)) < 0.001) {
+        newton_status <- "Strict convergence achieved"
+        break
+      }
       alpha <- 1
-      repeat {
-        trial <- opt$par - alpha * step
-        ftrial <- obj$fn(trial)
-        if (is.finite(ftrial) && ftrial <= opt$objective) break
-        alpha <- alpha / 2
-        if (alpha < 1 / 128) {
-          trial <- opt$par
+      accepted <- FALSE
+      while (alpha >= 1 / 128) {
+        trial <- newton_par - alpha * direction
+        trial_obj <- tryCatch(suppressWarnings(obj$fn(trial)), error = function(e) NA_real_)
+        if (is.finite(trial_obj) && trial_obj < current_obj) {
+          accepted <- TRUE
           break
         }
+        alpha <- alpha / 2
       }
-      d <- run_nlminb(trial, reltol = 1e-12, xtol = 1e-12, iterations = 3000L)
-      if (is.finite(d$objective) && d$objective <= opt$objective + 1e-6) {
-        opt <- list(par = d$par, objective = d$objective, convergence = d$convergence)
+      if (!accepted) {
+        newton_status <- "Newton refinement stopped: backtracking found no improving step"
+        break
+      }
+      newton_par <- trial
+    }
+    if (newton_status == "Maximum Newton iterations reached") {
+      final_curvature <- tryCatch(
+        sdreport(obj, par.fixed = newton_par, bias.correct = FALSE),
+        error = function(e) NULL
+      )
+      if (!is.null(final_curvature) && isTRUE(final_curvature$pdHess)) {
+        final_H <- tryCatch(solve(final_curvature$cov.fixed), error = function(e) NULL)
+        if (!is.null(final_H)) {
+          final_g <- obj$gr(newton_par)
+          final_step <- tryCatch(solve(final_H, final_g), error = function(e) NULL)
+          if (!is.null(final_step) &&
+            max(abs(final_g / sqrt(pmax(diag(final_H), .Machine$double.eps)))) < 0.01 &&
+            max(abs(final_step)) < 0.001) {
+            newton_status <- "Strict convergence achieved"
+          }
+        }
       }
     }
-    if (!primary) saveRDS(list(opt = opt, signature = signature), checkpoint)
+    opt2 <- list(
+      par = newton_par, objective = obj$fn(newton_par),
+      convergence = if (newton_status == "Strict convergence achieved") 0L else 1L,
+      message = newton_status
+    )
+    selected_pass <- if (opt2$objective <= opt1$objective) 2L else 1L
+    selected <- if (selected_pass == 2L) opt2 else opt1
+    opt <- list(
+      par = selected$par, objective = selected$objective,
+      convergence = selected$convergence,
+      message = if (selected_pass == 2L) {
+        paste0("Newton refinement: ", selected$message)
+      } else {
+        paste0("BFGS: ", selected$message)
+      }
+    )
   }
   sdr <- sdreport(obj, par.fixed = opt$par, bias.correct = FALSE)
   if (!sdr$pdHess) stop(label, ": fixed-parameter Hessian not positive definite")
@@ -340,12 +395,26 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
   H <- solve(sdr$cov.fixed)
   scaled <- max(abs(gradient / sqrt(pmax(diag(H), .Machine$double.eps))))
   newton <- tryCatch(max(abs(solve(H, gradient))), error = function(e) NA_real_)
-  if (!is.finite(newton) || scaled >= .02 || newton >= .01) {
-    warning(
-      label, ": convergence requires review (scaled score=", signif(scaled, 4),
-      "; Newton step=", signif(newton, 4), ")"
+  convergence_class <- if (is.finite(newton) && scaled < 0.01 && newton < 0.001) {
+    "strict"
+  } else if (is.finite(newton) && scaled < 0.02 && newton < 0.01) {
+    "pragmatic"
+  } else {
+    "failed"
+  }
+  if (convergence_class == "failed") {
+    stop(
+      label, ": fit remains materially nonstationary (scaled score=",
+      signif(scaled, 6), "; Newton step=", signif(newton, 6), ")"
     )
   }
+  if (convergence_class == "pragmatic") {
+    warning(
+      label, ": pragmatic rather than strict convergence (scaled score=",
+      signif(scaled, 6), "; Newton step=", signif(newton, 6), ")"
+    )
+  }
+  if (!primary && !valid) saveRDS(list(opt = opt, signature = signature), checkpoint)
   if (length(full$q) != length(inputs$left_rows) + length(inputs$right_rows)) {
     stop(label, ": latent ACTH count mismatch")
   }
@@ -369,17 +438,20 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
     N = nrow(data), J = D$J, objective = opt$objective,
     optimizer_code = opt$convergence, scaled_score = scaled,
     max_newton_step = newton, pd_hessian = sdr$pdHess,
+    convergence_class = convergence_class,
     checkpoint_reused = valid
   )
 }
 primary_dir <- file.path(PROJECT_DIR, "Outputs", "analysis_outputs_tmb_acth_age_breed")
 primary_checkpoint <- file.path(primary_dir, "tmb_fit.rds")
 primary_compatible <- primary_data_matches(file.path(primary_dir, "analysis_dataset.csv"))
+if (REFIT_PRIMARY) stop("REFIT_PRIMARY is not supported: run the primary analysis first.")
+if (!primary_compatible) stop("Primary analysis_dataset.csv differs from the sensitivity input. Run the primary analysis on the same data first.")
 primary <- fit_one("Censored", dat, TRUE,
-  if (!REFIT_PRIMARY && primary_compatible) primary_checkpoint else out("sensitivity_primary_fit.rds"),
-  allow_saved = !REFIT_PRIMARY, primary = !REFIT_PRIMARY && primary_compatible
+  primary_checkpoint,
+  allow_saved = TRUE, primary = TRUE
 )
-# In the event the primary fit was not reusable, save a local checkpoint after fitting.
+# The primary fit is reused only from its compatible checkpoint.
 # The alternative models use the original full cohort or exact-assay subset.
 boundary <- fit_one("Boundary-imputed", dat, FALSE,
   out("boundary_imputed_fit.rds"),
@@ -395,7 +467,8 @@ fit_summary <- bind_rows(lapply(fits, function(f) {
     Method = f$label, Observations = f$N, Animals = f$J,
     Objective = f$objective, Optimizer_code = f$optimizer_code,
     Max_scaled_score = f$scaled_score, Max_Newton_step = f$max_newton_step,
-    Positive_definite_Hessian = f$pd_hessian, Checkpoint_reused = f$checkpoint_reused
+    Positive_definite_Hessian = f$pd_hessian, Convergence_class = f$convergence_class,
+    Checkpoint_reused = f$checkpoint_reused
   )
 }))
 write.csv(fit_summary, out("fit_summary.csv"), row.names = FALSE)
