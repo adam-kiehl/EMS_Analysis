@@ -1577,6 +1577,280 @@ hyperinsulinemia_plot <- ggplot(
 save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.tiff", width = 8.5)
 ```
 
+# Supplemental figures
+
+```{r export-reconstructed-assays}
+# Append this code as the final R Markdown chunk in the analysis.
+# Exact observations remain unchanged; censored insulin uses conditional means;
+# censored ACTH uses the existing fitted latent reconstruction.
+
+acth_reconstructed <- exp(latent_log_acth)
+insulin_reconstructed <- dat$insulin
+
+mu_insulin <- as.vector(
+  Xy %*% beta_y_hat +
+    beta_acth_hat * ((latent_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE) +
+    full$u_y[dat$animal + 1L]
+)
+sigma_insulin <- as.numeric(sigma_y_hat)
+
+truncated_lognormal_mean <- function(limit, mu, sigma, side) {
+  z <- (log(limit) - mu) / sigma
+  if (side == "left") {
+    log_ratio <- pnorm(z - sigma, log.p = TRUE) - pnorm(z, log.p = TRUE)
+  } else if (side == "right") {
+    log_ratio <- pnorm(z - sigma, lower.tail = FALSE, log.p = TRUE) -
+      pnorm(z, lower.tail = FALSE, log.p = TRUE)
+  } else {
+    stop("Invalid censoring direction.")
+  }
+  exp(mu + sigma^2 / 2 + log_ratio)
+}
+
+for (side in c("left", "right")) {
+  idx <- which(dat$insulin_censor == side)
+  if (length(idx)) {
+    insulin_reconstructed[idx] <- truncated_lognormal_mean(
+      limit = dat$insulin[idx],
+      mu = mu_insulin[idx],
+      sigma = sigma_insulin,
+      side = side
+    )
+  }
+}
+
+reconstructed_assays <- data.frame(
+  source_row = dat$source_row,
+  animal_id = as.character(dat$animal_id),
+  sex = as.character(dat$sex),
+  season = as.character(dat$season),
+  breed = as.character(dat$breed),
+  insulin = insulin_reconstructed,
+  acth = acth_reconstructed,
+  insulin_censor = dat$insulin_censor,
+  acth_censor = dat$acth_censor
+)
+
+stopifnot(
+  nrow(reconstructed_assays) == nrow(dat),
+  all(is.finite(reconstructed_assays$insulin)),
+  all(is.finite(reconstructed_assays$acth)),
+  all(reconstructed_assays$insulin > 0),
+  all(reconstructed_assays$acth > 0),
+  all(insulin_reconstructed[dat$insulin_censor == "none"] ==
+    dat$insulin[dat$insulin_censor == "none"]),
+  all(acth_reconstructed[dat$acth_censor == "none"] ==
+    dat$acth[dat$acth_censor == "none"])
+)
+
+tol <- 1e-10
+for (assay in c("insulin", "acth")) {
+  values <- reconstructed_assays[[assay]]
+  limits <- dat[[assay]]
+  censor <- dat[[paste0(assay, "_censor")]]
+  left <- censor == "left"
+  right <- censor == "right"
+  stopifnot(
+    all(values[left] <= limits[left] * (1 + tol)),
+    all(values[right] >= limits[right] * (1 - tol))
+  )
+}
+
+write.csv(reconstructed_assays, out("reconstructed_assays.csv"), row.names = FALSE)
+```
+
+The following four figures describe observation-level reconstructed insulin values. Exact observations are unchanged; censored insulin observations are represented by fitted conditional means. These descriptive summaries are not model-standardized predictions, and no hypothesis tests or significance annotations are shown. Sample sizes count observations, not unique animals.
+
+**Draft figure caption: Supplemental Figure 1. Insulin concentrations by breed and season.** Points indicate the median reconstructed insulin concentration (µIU/mL), horizontal segments indicate the interquartile range, and labels give the number of observations in each breed-by-season group. Panels show spring, summer, fall, and winter. The 50 most frequently observed eligible breeds are shown separately; "Equine, Nos" and "Horse, Nos" are excluded from the top-50 ranking and included in "Other Breed" along with all remaining breeds. "All Equids" summarizes the full analysis dataset, and the vertical reference line in each panel indicates its seasonal median. Uncensored measurements retain their reported values; censored insulin measurements use fitted conditional means. These are descriptive distributions, not model-adjusted estimates.
+
+```{r supplemental-breed-season}
+# Select the 50 most frequent eligible breeds by observation count.
+breed_top50 <- reconstructed_assays |>
+  filter(!is.na(breed), !breed %in% c("Equine, Nos", "Horse, Nos")) |>
+  count(breed, name = "n_observations", sort = TRUE) |>
+  arrange(desc(n_observations), breed) |>
+  slice_head(n = 50) |>
+  pull(breed)
+
+supp_breed_data <- reconstructed_assays |>
+  mutate(
+    season = factor(season, levels = c("Spring", "Summer", "Fall", "Winter")),
+    breed_group = if_else(!is.na(breed) & breed %in% breed_top50,
+      breed, "Other Breed"
+    )
+  )
+
+supp_breed_season <- supp_breed_data |>
+  group_by(breed_group, season) |>
+  summarise(
+    median_insulin = median(insulin),
+    q25 = unname(quantile(insulin, 0.25)),
+    q75 = unname(quantile(insulin, 0.75)),
+    n = n(), .groups = "drop"
+  )
+supp_all_season <- supp_breed_data |>
+  group_by(season) |>
+  summarise(
+    median_insulin = median(insulin),
+    q25 = unname(quantile(insulin, 0.25)),
+    q75 = unname(quantile(insulin, 0.75)),
+    n = n(), .groups = "drop"
+  ) |>
+  mutate(breed_group = "All Equids")
+
+supp_breed_order <- supp_breed_season |>
+  group_by(breed_group) |>
+  summarise(overall_median = median(median_insulin), .groups = "drop") |>
+  arrange(desc(overall_median), breed_group) |>
+  pull(breed_group)
+supp_breed_season_plot_data <- bind_rows(supp_all_season, supp_breed_season) |>
+  mutate(breed_group = factor(breed_group,
+    levels = rev(c("All Equids", supp_breed_order))
+  ))
+
+supp_breed_season_plot <- ggplot(
+  supp_breed_season_plot_data,
+  aes(y = breed_group, color = season)
+) +
+  geom_segment(aes(x = q25, xend = q75, yend = breed_group), linewidth = 0.85) +
+  geom_point(aes(x = median_insulin), size = 1.9) +
+  geom_text(aes(x = q75, label = paste0("N=", n)),
+    hjust = -0.1, size = 2.5, show.legend = FALSE
+  ) +
+  geom_vline(
+    data = supp_all_season, aes(xintercept = median_insulin),
+    inherit.aes = FALSE, color = "grey30", linewidth = 0.55
+  ) +
+  facet_grid(. ~ season) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.25))) +
+  labs(x = "Insulin (µIU/mL)", y = "Breed") +
+  publication_theme(10) +
+  theme(
+    axis.text.y = element_text(size = 7),
+    strip.text.x = element_text(size = 10)
+  )
+save_and_print_plot(supp_breed_season_plot,
+  "supplemental_insulin_by_breed_season.tiff",
+  width = 12, height = 12
+)
+```
+
+**Draft figure caption: Supplemental Figure 2. Insulin concentrations by breed and sex.** Points indicate the median reconstructed insulin concentration (µIU/mL), horizontal segments indicate the interquartile range, and labels give the number of observations in each breed-by-sex group. All four sex categories are included. The 50 most frequently observed eligible breeds are shown separately; "Equine, Nos" and "Horse, Nos" are grouped with other nonselected breeds as "Other Breed". "All Equids" includes every observation, and the vertical reference line in each panel indicates its sex-specific median. Censored insulin observations are represented by fitted conditional means. Counts represent observations rather than unique animals; summaries are descriptive and unadjusted.
+
+```{r supplemental-breed-sex}
+supp_breed_sex <- supp_breed_data |>
+  mutate(sex = factor(sex, levels = c(
+    "Castrated males", "Intact females", "Intact males", "Spayed females"
+  ))) |>
+  group_by(breed_group, sex) |>
+  summarise(
+    median_insulin = median(insulin),
+    q25 = unname(quantile(insulin, 0.25)),
+    q75 = unname(quantile(insulin, 0.75)),
+    n = n(), .groups = "drop"
+  )
+supp_all_sex <- supp_breed_data |>
+  mutate(sex = factor(sex, levels = c(
+    "Castrated males", "Intact females", "Intact males", "Spayed females"
+  ))) |>
+  group_by(sex) |>
+  summarise(
+    median_insulin = median(insulin),
+    q25 = unname(quantile(insulin, 0.25)),
+    q75 = unname(quantile(insulin, 0.75)),
+    n = n(), .groups = "drop"
+  ) |>
+  mutate(breed_group = "All Equids")
+supp_breed_sex_order <- supp_breed_sex |>
+  group_by(breed_group) |>
+  summarise(overall_median = median(median_insulin), .groups = "drop") |>
+  arrange(desc(overall_median), breed_group) |>
+  pull(breed_group)
+supp_breed_sex_plot_data <- bind_rows(supp_all_sex, supp_breed_sex) |>
+  mutate(breed_group = factor(breed_group,
+    levels = rev(c("All Equids", supp_breed_sex_order))
+  ))
+
+supp_breed_sex_plot <- ggplot(
+  supp_breed_sex_plot_data, aes(y = breed_group, color = sex)
+) +
+  geom_segment(aes(x = q25, xend = q75, yend = breed_group), linewidth = 0.85) +
+  geom_point(aes(x = median_insulin), size = 1.9) +
+  geom_text(aes(x = q75, label = paste0("N=", n)),
+    hjust = -0.1, size = 2.5, show.legend = FALSE
+  ) +
+  geom_vline(
+    data = supp_all_sex, aes(xintercept = median_insulin),
+    inherit.aes = FALSE, color = "grey30", linewidth = 0.55
+  ) +
+  facet_grid(. ~ sex) +
+  scale_color_manual(values = plot_colors, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.25))) +
+  labs(x = "Insulin (µIU/mL)", y = "Breed") +
+  publication_theme(10) +
+  theme(
+    axis.text.y = element_text(size = 7),
+    strip.text.x = element_text(size = 10)
+  )
+save_and_print_plot(supp_breed_sex_plot,
+  "supplemental_insulin_by_breed_sex.tiff",
+  width = 12, height = 12
+)
+```
+
+**Draft figure caption: Supplemental Figure 3. Reconstructed insulin distributions by sex within season.** Violin plots show the distributions of natural-log-transformed insulin concentrations (µIU/mL) for each sex category, with embedded boxplots indicating the median and interquartile range. Panels represent spring, summer, fall, and winter. Exact insulin measurements are unchanged, while censored measurements are replaced by fitted conditional means. The distributions are descriptive and no statistical significance comparisons are displayed.
+
+```{r supplemental-violin-sex-within-season}
+supp_violin_data <- reconstructed_assays |>
+  mutate(
+    season = factor(season, levels = c("Spring", "Summer", "Fall", "Winter")),
+    sex = factor(sex, levels = c(
+      "Castrated males", "Intact females", "Intact males", "Spayed females"
+    )),
+    log_insulin = log(insulin)
+  )
+supp_violin_sex_plot <- ggplot(
+  supp_violin_data, aes(x = sex, y = log_insulin, fill = sex)
+) +
+  geom_violin(width = 0.85, alpha = 0.7, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", alpha = 0.9) +
+  facet_wrap(~season, nrow = 1) +
+  scale_fill_manual(values = plot_colors, guide = "none") +
+  scale_x_discrete(labels = c(
+    "Castrated males" = "Castrated\nmales",
+    "Intact females" = "Intact\nfemales",
+    "Intact males" = "Intact\nmales",
+    "Spayed females" = "Spayed\nfemales"
+  )) +
+  labs(x = NULL, y = "ln(Insulin [µIU/mL])") +
+  publication_theme(10) +
+  theme(axis.text.x = element_text(size = 8))
+save_and_print_plot(supp_violin_sex_plot,
+  "supplemental_violin_sex_within_season.tiff",
+  width = 11, height = 4.5
+)
+```
+
+**Draft figure caption: Supplemental Figure 4. Reconstructed insulin distributions by season within sex.** Violin plots show the distributions of natural-log-transformed insulin concentrations (µIU/mL) across spring, summer, fall, and winter, with embedded boxplots indicating the median and interquartile range. Panels represent the four sex categories. Exact insulin measurements are unchanged, while censored measurements are replaced by fitted conditional means. The distributions are descriptive and no statistical significance comparisons are displayed.
+
+```{r supplemental-violin-season-within-sex}
+supp_violin_season_plot <- ggplot(
+  supp_violin_data, aes(x = season, y = log_insulin, fill = season)
+) +
+  geom_violin(width = 0.85, alpha = 0.7, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white", alpha = 0.9) +
+  facet_wrap(~sex, nrow = 1) +
+  scale_fill_manual(values = plot_colors, guide = "none") +
+  labs(x = NULL, y = "ln(Insulin [µIU/mL])") +
+  publication_theme(10) +
+  theme(axis.text.x = element_text(size = 8))
+save_and_print_plot(supp_violin_season_plot,
+  "supplemental_violin_season_within_sex.tiff",
+  width = 11, height = 4.5
+)
+```
+
 # Interpretation notes
 
 The insulin coefficients are on the log-median scale. Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
