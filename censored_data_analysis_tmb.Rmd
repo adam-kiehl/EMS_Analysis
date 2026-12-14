@@ -1317,7 +1317,7 @@ season_within_sex_plot <- ggplot(
   geom_point(size = 2.3, color = "#0072B2") +
   coord_flip() +
   scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
-  facet_wrap(~sex, scales = "free_y") +
+  facet_wrap(~sex, scales = "fixed") +
   labs(
     title = "Season ratios of predicted median insulin within sex",
     x = NULL, y = "Ratio of predicted medians (log scale)"
@@ -1350,24 +1350,32 @@ write_and_print(
   type = "ratio"
 )
 
-# Line breaks are for the plotted category labels only; contrasts in the CSV
-# retain their original text and all ratios remain unchanged.
+# Abbreviations are for plotted labels only; CSV contrasts and ratios are unchanged.
 ```
 
-**Draft figure caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each panel uses the same contrast order; long sex labels wrap after “vs.” Points and bars show ratios and 95% CIs on a logarithmic axis, with the dashed line at 1 indicating equality. Predictions are standardized over empirical ACTH and breed distributions.
+**Draft figure caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each panel uses the same contrast order and common axes; sex categories are abbreviated MI, MC, FI, and FS. Points and bars show ratios and 95% CIs on a logarithmic axis, with the dashed line at 1 indicating equality. Predictions are standardized over empirical ACTH and breed distributions.
 
 ```{r sex-within-season-ratios-figure}
 sex_within_season_plot <- ggplot(
-  sex_within_season_ratios,
+  sex_within_season_ratios |>
+    mutate(season = factor(season, levels = c("Spring", "Summer", "Fall", "Winter"))),
   aes(factor(contrast, levels = rev(unique(contrast))), ratio)
 ) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40") +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.15, linewidth = 0.6) +
   geom_point(size = 2.3, color = "#D55E00") +
-  scale_x_discrete(labels = function(x) sub(" vs ", " vs\n", x, fixed = TRUE)) +
+  scale_x_discrete(labels = function(x) {
+    sex_abbreviations <- c(
+      "Intact males" = "MI", "Castrated males" = "MC",
+      "Intact females" = "FI", "Spayed females" = "FS"
+    )
+    vapply(strsplit(x, " vs ", fixed = TRUE), function(parts) {
+      paste(unname(sex_abbreviations[parts]), collapse = " vs ")
+    }, character(1))
+  }) +
   coord_flip() +
   scale_y_log10(labels = function(x) format(x, scientific = FALSE, trim = TRUE)) +
-  facet_wrap(~season, scales = "free_y") +
+  facet_wrap(~season, scales = "fixed") +
   labs(
     title = "Sex ratios of predicted median insulin within season",
     x = NULL, y = "Ratio of predicted medians (log scale)"
