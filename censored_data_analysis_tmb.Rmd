@@ -595,6 +595,129 @@ if (convergence_class == "pragmatic") {
 saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
 ```
 
+**Suggested table caption:**
+
+*Supplementary Table S1. Fixed-effect coefficient estimates from joint censored lognormal mixed-effects regression models of insulin and ACTH.* Coefficients are reported on the logarithmic scale. Exponentiated coefficients represent multiplicative changes in the conditional median outcome, with 95% Wald confidence intervals. ACTH is standardized using the mean and standard deviation of log-ACTH among uncensored observations; age is standardized using the analysis dataset. Season, sex, and breed are categorical predictors. Season-by-sex interaction coefficients represent departures from the corresponding additive effects.
+
+```{r fixed-effect-coefficients}
+# Extract fixed-effect estimates and covariance matrix.
+fixed_est <- opt$par
+fixed_se <- sqrt(diag(sdr$cov.fixed))
+
+# Identify coefficients for each submodel.
+iy <- which(names(fixed_est) == "beta_y")
+ia <- which(names(fixed_est) == "beta_acth")
+ix <- which(names(fixed_est) == "beta_x")
+
+stopifnot(
+  length(iy) == ncol(Xy),
+  length(ia) == 1L,
+  length(ix) == ncol(Xx),
+  length(fixed_se) == length(fixed_est)
+)
+
+# Construct readable coefficient labels.
+label_terms <- function(terms) {
+  vapply(terms, function(term) {
+    if (term == "(Intercept)") {
+      return("Intercept")
+    }
+
+    parts <- strsplit(term, ":", fixed = TRUE)[[1]]
+
+    parts <- vapply(parts, function(part) {
+      if (startsWith(part, "season")) {
+        return(paste0(
+          sub("^season", "", part),
+          " vs ", levels(dat$season)[1]
+        ))
+      }
+      if (startsWith(part, "sex")) {
+        return(paste0(
+          sub("^sex", "", part),
+          " vs ", levels(dat$sex)[1]
+        ))
+      }
+      if (startsWith(part, "breed")) {
+        return(paste0(
+          sub("^breed", "", part),
+          " vs ", levels(dat$breed)[1]
+        ))
+      }
+      if (part == "age_scaled") {
+        return("Age (per 1 SD)")
+      }
+      part
+    }, character(1))
+
+    paste(parts, collapse = " × ")
+  }, character(1))
+}
+
+# Assemble coefficient estimates.
+coef_table <- data.frame(
+  Model = c(
+    rep("Insulin", length(iy) + 1L),
+    rep("ACTH", length(ix))
+  ),
+  Predictor = c(
+    label_terms(colnames(Xy)),
+    "Log-ACTH (per 1 SD)",
+    label_terms(colnames(Xx))
+  ),
+  Estimate = c(
+    fixed_est[iy],
+    fixed_est[ia],
+    fixed_est[ix]
+  ),
+  SE = c(
+    fixed_se[iy],
+    fixed_se[ia],
+    fixed_se[ix]
+  ),
+  stringsAsFactors = FALSE
+)
+
+# Wald confidence intervals and two-sided p-values.
+coef_table <- coef_table |>
+  mutate(
+    lower = Estimate - qnorm(0.975) * SE,
+    upper = Estimate + qnorm(0.975) * SE,
+    ratio = exp(Estimate),
+    ratio_lower = exp(lower),
+    ratio_upper = exp(upper),
+    p_value = 2 * pnorm(abs(Estimate / SE), lower.tail = FALSE)
+  )
+
+# Format for publication.
+coef_display <- coef_table |>
+  transmute(
+    Model,
+    Predictor,
+    `Coefficient (β)` = sprintf("%.3f", Estimate),
+    `SE` = sprintf("%.3f", SE),
+    `Exp(β) (95% CI)` = sprintf(
+      "%.2f (%.2f–%.2f)",
+      ratio, ratio_lower, ratio_upper
+    ),
+    `p-value` = format_p(p_value)
+  )
+
+# Save table as a .csv
+write.csv(
+  coef_display,
+  file = file.path(OUTPUT_DIR, "fixed_effect_coefficients.csv"),
+  row.names = FALSE
+)
+
+# Print only the manuscript-ready table.
+knitr::kable(
+  coef_display,
+  booktabs = TRUE,
+  align = c("l", "l", "r", "r", "r", "r")
+)
+```
+
 These diagnostics integrate over the modeled distribution of animal-level insulin
 random intercepts rather than conditioning on fitted animal intercepts. The
 marginal log-insulin distribution, conditional on the fitted ACTH values and
