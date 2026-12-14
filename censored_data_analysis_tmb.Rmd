@@ -616,6 +616,10 @@ stopifnot(
   length(fixed_se) == length(fixed_est)
 )
 
+format_p <- function(p) {
+  ifelse(is.na(p), "NA", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+}
+
 # Construct readable coefficient labels.
 label_terms <- function(terms) {
   vapply(terms, function(term) {
@@ -1080,9 +1084,6 @@ all_pairwise_ratios <- function(simulation_matrix, point_estimates, strata = NUL
 format_ci <- function(est, lo, hi, digits = 1L) {
   fmt <- paste0("%.", digits, "f")
   paste0(sprintf(fmt, est), " (", sprintf(fmt, lo), "–", sprintf(fmt, hi), ")")
-}
-format_p <- function(p) {
-  ifelse(is.na(p), "NA", ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
 }
 publication_table <- function(x, type = "generic") {
   if (type == "median") {
