@@ -1,0 +1,439 @@
+---
+title: "Incremental marginal R-squared for the censored insulin model"
+author: "Adam Kiehl"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: false
+  pdf_document:
+    toc: false
+knit: |
+  (function(input, encoding) {
+    data_file <- if (exists("DATA_FILE", inherits = TRUE)) DATA_FILE else "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
+    project_dir <- dirname(dirname(normalizePath(data_file, mustWork = TRUE)))
+    output_dir <- file.path(project_dir, "Outputs", "analysis_outputs_tmb_acth_age_breed")
+    dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+    rmarkdown::render(input, encoding = encoding, output_dir = output_dir)
+  })
+---
+
+# Purpose and estimands
+
+This standalone supplementary analysis reuses the full-model checkpoint from the primary TMB analysis and fits five reduced joint models with the **same censored insulin/ACTH likelihood**, ACTH submodel, and animal-level random effects. It reports full-model marginal and conditional R² and incremental marginal R² (ΔR²) for predictor groups. No bootstrap or confidence intervals are calculated.
+
+All R² quantities are on the **log-insulin latent-response scale**. Marginal R² is the variance of the insulin fixed-effects predictor divided by that variance plus the estimated insulin random-intercept and residual variances. Conditional R² also includes the insulin random-intercept variance in the numerator. For each group, ΔR² is the full-model marginal R² minus the reduced-model marginal R². Because model variance components are re-estimated, ΔR² is a model comparison, not an exact, unique partition of total variance; negative values are retained. Contributions overlap and must not be summed.
+
+For censored ACTH values, the fixed-effects predictor uses the fitted conditional latent log-ACTH values (TMB random-effect modes), while exactly observed ACTH uses its measured log value. These are conditional-mode plug-in R² summaries, not an integration over uncertainty in censored ACTH. All model comparisons use the same observations and the same ACTH submodel.
+
+**Hierarchical contrasts:** Removing season removes season and season × sex; removing sex removes sex and season × sex; removing only the interaction retains both main effects. ACTH and breed are removed individually while the other insulin predictors remain.
+
+```{r setup, include=FALSE}
+library(TMB)
+library(data.table)
+library(dplyr)
+library(knitr)
+
+if (!exists("DATA_FILE")) DATA_FILE <- "./Data/ems_dataset_continuous_censored_acth_age_breed.csv"
+if (!exists("OPENMP_THREADS")) {
+  cores <- parallel::detectCores(logical = FALSE)
+  OPENMP_THREADS <- if (is.na(cores)) 1L else max(1L, as.integer(cores) - 1L)
+}
+if (!exists("OPT_ITER_MAX")) OPT_ITER_MAX <- 1500L
+DATA_FILE <- normalizePath(DATA_FILE, mustWork = TRUE)
+PROJECT_DIR <- dirname(dirname(DATA_FILE))
+OUTPUT_DIR <- file.path(PROJECT_DIR, "Outputs", "analysis_outputs_tmb_acth_age_breed")
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+out <- function(filename) file.path(OUTPUT_DIR, filename)
+knitr::opts_knit$set(root.dir = OUTPUT_DIR)
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+# Reconstruct the primary analysis dataset
+
+```{r data}
+parse_assay <- function(x, nm) {
+  z <- trimws(as.character(x))
+  z <- sub("(\\.[^.]*?)\\.$", "\\1", z)
+  z[z %in% c("", "NA", "N/A", ".")] <- NA_character_
+  left <- !is.na(z) & grepl("<", z, fixed = TRUE)
+  right <- !is.na(z) & grepl(">", z, fixed = TRUE)
+  v <- suppressWarnings(as.numeric(gsub("[<>,[:space:]]", "", z)))
+  if (any(!is.na(z) & (!is.finite(v) | is.na(v)))) stop("Unparseable ", nm, " values")
+  list(value = v, censor = ifelse(left, "left", ifelse(right, "right", "none")), original = z)
+}
+
+raw <- fread(DATA_FILE, data.table = FALSE, showProgress = TRUE)
+
+req <- c(
+  "INSULIN", "Season", "Patient Sex", "Patient Age",
+  "ACTH BASELINE", "AnimalID", "Patient Breed"
+)
+if (!all(req %in% names(raw))) {
+  stop("Missing: ", paste(setdiff(req, names(raw)), collapse = ", "))
+}
+
+i <- parse_assay(raw[["INSULIN"]], "INSULIN")
+a <- parse_assay(raw[["ACTH BASELINE"]], "ACTH")
+
+dat <- tibble(
+  source_row = seq_len(nrow(raw)),
+  insulin = i$value,
+  insulin_censor = i$censor,
+  insulin_reported = i$original,
+  acth = a$value,
+  acth_censor = a$censor,
+  acth_reported = a$original,
+  season = factor(trimws(raw$Season),
+    levels = c("Spring", "Summer", "Fall", "Winter")
+  ),
+  sex = factor(trimws(raw[["Patient Sex"]])),
+  breed = factor(na_if(trimws(as.character(raw[["Patient Breed"]])), "")),
+  age = suppressWarnings(as.numeric(trimws(as.character(raw[["Patient Age"]])))),
+  animal_id = factor(trimws(as.character(raw$AnimalID)))
+)
+
+# Validate the notebook output without removing observations.
+invalid <- !is.finite(dat$insulin) | dat$insulin <= 0 |
+  !is.finite(dat$acth) | dat$acth <= 0 |
+  !is.finite(dat$age) |
+  is.na(dat$season) |
+  is.na(dat$sex) | trimws(as.character(dat$sex)) == "" |
+  is.na(dat$breed) |
+  is.na(dat$animal_id) | trimws(as.character(dat$animal_id)) == ""
+
+if (any(invalid)) {
+  stop(
+    sum(invalid), " observations fail validation. ",
+    "Correct the notebook cleaning before modeling."
+  )
+}
+
+if (nrow(dat) != nrow(raw)) {
+  stop("Dataset size changed during R preparation.")
+}
+
+dat <- droplevels(dat)
+
+exact_x <- log(dat$acth[dat$acth_censor == "none"])
+LOG_ACTH_CENTER <- mean(exact_x)
+LOG_ACTH_SCALE <- sd(exact_x)
+
+if (!is.finite(LOG_ACTH_SCALE) || LOG_ACTH_SCALE <= 0) {
+  stop("Invalid exact ACTH scale")
+}
+
+dat <- dat |> mutate(
+  insulin_code = unname(c(left = -1L, none = 0L, right = 1L)[insulin_censor]),
+  acth_code = unname(c(left = -1L, none = 0L, right = 1L)[acth_censor]),
+  animal = as.integer(animal_id) - 1L
+)
+
+
+```
+
+# Reconstruct and load the original TMB likelihood
+
+```{r model, results='hide'}
+Xy <- model.matrix(~ season * sex + breed, dat)
+# Center and standardize age for numerical conditioning; no observations change.
+AGE_MEAN <- mean(dat$age)
+AGE_SD <- sd(dat$age)
+if (!is.finite(AGE_SD) || AGE_SD <= 0) stop("Age has zero or invalid standard deviation.")
+dat$age_scaled <- (dat$age - AGE_MEAN) / AGE_SD
+message(sprintf("ACTH age standardization: mean = %.6f; SD = %.6f years", AGE_MEAN, AGE_SD))
+Xx <- model.matrix(~ season + sex + age_scaled, dat)
+left_rows <- which(dat$acth_censor == "left")
+right_rows <- which(dat$acth_censor == "right")
+crows <- c(left_rows, right_rows)
+cpos <- integer(nrow(dat))
+cpos[crows] <- seq_along(crows) - 1L
+D <- list(
+  N = nrow(dat), Ky = ncol(Xy), Kx = ncol(Xx), J = nlevels(dat$animal_id), Xy = unname(Xy), Xx = unname(Xx),
+  animal = dat$animal, log_insulin = log(dat$insulin), insulin_cens = dat$insulin_code,
+  log_acth_limit = log(dat$acth), acth_cens = dat$acth_code, cens_pos = cpos,
+  log_acth_center = LOG_ACTH_CENTER, log_acth_scale = LOG_ACTH_SCALE
+)
+P <- list(
+  beta_y = c(median(log(dat$insulin[dat$insulin_censor == "none"])), rep(0, ncol(Xy) - 1)),
+  beta_acth = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1)),
+  log_sigma_y = log(sd(log(dat$insulin[dat$insulin_censor == "none"]))), log_sigma_x = log(LOG_ACTH_SCALE),
+  log_tau_y = log(.25), log_tau_x = log(.25), u_y = rep(0, D$J), u_x = rep(0, D$J), q = rep(log(.25), length(crows))
+)
+cpp <- "
+#include <TMB.hpp>
+template<class Type> Type objective_function<Type>::operator() () {
+ DATA_INTEGER(N); DATA_INTEGER(Ky); DATA_INTEGER(Kx); DATA_INTEGER(J);
+ DATA_MATRIX(Xy); DATA_MATRIX(Xx); DATA_IVECTOR(animal);
+ DATA_VECTOR(log_insulin); DATA_IVECTOR(insulin_cens); DATA_VECTOR(log_acth_limit);
+ DATA_IVECTOR(acth_cens); DATA_IVECTOR(cens_pos); DATA_SCALAR(log_acth_center); DATA_SCALAR(log_acth_scale);
+ PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER_VECTOR(beta_x);
+ PARAMETER(log_sigma_y); PARAMETER(log_sigma_x); PARAMETER(log_tau_y); PARAMETER(log_tau_x);
+ PARAMETER_VECTOR(u_y); PARAMETER_VECTOR(u_x); PARAMETER_VECTOR(q);
+ Type sy=exp(log_sigma_y),sx=exp(log_sigma_x),ty=exp(log_tau_y),tx=exp(log_tau_x),nll=0;
+ for(int j=0;j<J;j++){nll-=dnorm(u_y(j),Type(0),ty,true);nll-=dnorm(u_x(j),Type(0),tx,true);}
+ for(int i=0;i<N;i++){
+  Type lx=log_acth_limit(i),jac=0;
+  if(acth_cens(i)==-1){Type d=exp(q(cens_pos(i)));lx-=d;jac=q(cens_pos(i));}
+  if(acth_cens(i)==1){Type d=exp(q(cens_pos(i)));lx+=d;jac=q(cens_pos(i));}
+  Type mux=u_x(animal(i)); for(int k=0;k<Kx;k++) mux+=Xx(i,k)*beta_x(k);
+  nll-=dnorm(lx,mux,sx,true); if(acth_cens(i)!=0)nll-=jac;
+  Type muy=u_y(animal(i))+beta_acth*((lx-log_acth_center)/log_acth_scale);
+  for(int k=0;k<Ky;k++) muy+=Xy(i,k)*beta_y(k);
+  if(insulin_cens(i)==0)nll-=dnorm(log_insulin(i),muy,sy,true);
+  else if(insulin_cens(i)==-1)nll-=log(pnorm(log_insulin(i),muy,sy));
+  else nll-=log(pnorm(-log_insulin(i),-muy,sy));
+ }
+ ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
+ return nll;
+}"
+if (!file.exists(out("joint_censored_insulin_acth_tmb.cpp"))) {
+  writeLines(cpp, out("joint_censored_insulin_acth_tmb.cpp"))
+} else if (!identical(readLines(out("joint_censored_insulin_acth_tmb.cpp"), warn = FALSE),
+                       strsplit(cpp, "\n", fixed = TRUE)[[1]])) {
+  stop("Existing TMB C++ source differs from the attached primary analysis. Refusing to reuse it.")
+}
+dll <- TMB::dynlib(out("joint_censored_insulin_acth_tmb"))
+needs_compile <- !file.exists(dll) || file.info(out("joint_censored_insulin_acth_tmb.cpp"))$mtime > file.info(dll)$mtime
+if (needs_compile) {
+  ld <- getLoadedDLLs()
+  if ("joint_censored_insulin_acth_tmb" %in% names(ld)) dyn.unload(ld[["joint_censored_insulin_acth_tmb"]][["path"]])
+  unlink(c("joint_censored_insulin_acth_tmb.o", dll), force = TRUE)
+  # Compile in a separate R process so the child compiler's stdout and stderr
+  # can be redirected at the operating-system level. R-level capture.output(),
+  # sink(), suppressMessages(), and TMB trace settings cannot capture this stream.
+  compile_log <- tempfile("tmb_compile_", fileext = ".log")
+  compile_expression <- paste0(
+    "TMB::compile(",
+    deparse("joint_censored_insulin_acth_tmb.cpp"),
+    ", flags = ", deparse("-O2"), ")"
+  )
+  compile_status <- system2(
+    file.path(R.home("bin"), "Rscript"),
+    args = c("--vanilla", "-e", shQuote(compile_expression)),
+    stdout = compile_log,
+    stderr = compile_log
+  )
+  if (!identical(compile_status, 0L)) {
+    compile_output <- readLines(compile_log, warn = FALSE)
+    unlink(compile_log)
+    stop(
+      "TMB compilation failed. Compiler output:
+",
+      paste(compile_output, collapse = "
+"),
+      call. = FALSE
+    )
+  }
+  unlink(compile_log)
+}
+if (!("joint_censored_insulin_acth_tmb" %in% names(getLoadedDLLs()))) invisible(dyn.load(dll))
+invisible(capture.output(
+  suppressWarnings(suppressMessages(
+    capture.output(
+      TMB::openmp(OPENMP_THREADS, DLL = "joint_censored_insulin_acth_tmb"),
+      type = "message"
+    )
+  )),
+  type = "output"
+))
+```
+
+# Reuse full-model checkpoint
+
+```{r full-model}
+full_signature <- list(
+  N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
+  names = NULL, insulin_terms = colnames(Xy), acth_terms = colnames(Xx),
+  age_standardization = c(AGE_MEAN, AGE_SD), breed_levels = levels(dat$breed)
+)
+full_obj <- MakeADFun(D, P, random = c("u_y", "u_x", "q"),
+                       DLL = "joint_censored_insulin_acth_tmb", silent = TRUE,
+                       inner.control = list(maxit = 2000L, trace = FALSE))
+full_signature$names <- names(full_obj$par)
+fit_file <- out("tmb_fit.rds")
+if (!file.exists(fit_file)) stop("Full-model checkpoint not found: ", fit_file,
+                                 ". Run the primary analysis first.")
+full_saved <- readRDS(fit_file)
+if (!identical(full_saved$signature, full_signature) ||
+    !identical(names(full_saved$opt$par), names(full_obj$par))) {
+  stop("Primary-model checkpoint signature does not match the current data/design. Run the primary analysis first.")
+}
+if (!is.null(full_saved$diagnostics$convergence_class) &&
+    identical(full_saved$diagnostics$convergence_class, "failed")) {
+  stop("Primary-model checkpoint failed convergence diagnostics.")
+}
+full_par <- full_saved$opt$par
+if (!is.finite(full_obj$fn(full_par))) stop("Primary checkpoint yields non-finite objective.")
+```
+
+# Fit reduced models
+
+```{r reduced-models}
+# Same ACTH model in every comparison; only the insulin fixed-effects design changes.
+comparisons <- list(
+  season = list(label = "Season (including interaction)", formula = ~ sex + breed, acth = TRUE),
+  sex = list(label = "Sex (including interaction)", formula = ~ season + breed, acth = TRUE),
+  interaction = list(label = "Season × sex interaction", formula = ~ season + sex + breed, acth = TRUE),
+  acth = list(label = "ACTH", formula = ~ season * sex + breed, acth = FALSE),
+  breed = list(label = "Breed", formula = ~ season * sex, acth = TRUE)
+)
+
+# Start each reduced fit at the matching full-model coefficients and variance parameters.
+# Save one checkpoint per reduced fit so a completed fit is not repeated.
+full_fixed <- full_obj$env$parList(full_par)
+fit_reduced <- function(key, spec) {
+  X_reduced <- model.matrix(spec$formula, dat)
+  D_reduced <- D
+  D_reduced$Xy <- unname(X_reduced)
+  D_reduced$Ky <- ncol(X_reduced)
+  P_reduced <- P
+  P_reduced$beta_y <- setNames(full_fixed$beta_y, colnames(Xy))[colnames(X_reduced)]
+  P_reduced$beta_acth <- if (spec$acth) full_fixed$beta_acth else 0
+  P_reduced$beta_x <- full_fixed$beta_x
+  for (nm in c("log_sigma_y", "log_sigma_x", "log_tau_y", "log_tau_x")) {
+    P_reduced[[nm]] <- full_fixed[[nm]]
+  }
+  # Random effects remain integrated out by the same Laplace approximation.
+  map <- if (!spec$acth) list(beta_acth = factor(NA)) else NULL
+  obj <- MakeADFun(D_reduced, P_reduced, random = c("u_y", "u_x", "q"),
+                   map = map, DLL = "joint_censored_insulin_acth_tmb", silent = TRUE,
+                   inner.control = list(maxit = 2000L, trace = FALSE))
+  signature <- list(primary = full_signature, full_par = unname(full_par),
+                    key = key, terms = colnames(X_reduced), acth = spec$acth,
+                    parameter_names = names(obj$par))
+  checkpoint <- out(paste0("partial_r2_fit_", key, ".rds"))
+  saved <- if (file.exists(checkpoint)) readRDS(checkpoint) else NULL
+  if (!is.null(saved) && identical(saved$signature, signature)) {
+    fit <- saved$fit
+    message("Reusing reduced-model checkpoint: ", key)
+  } else {
+    message("Fitting reduced model: ", key)
+    stage1 <- optim(obj$par, obj$fn, obj$gr, method = "BFGS",
+                    control = list(maxit = OPT_ITER_MAX, reltol = 1e-8, trace = 0))
+    if (!is.finite(stage1$value) || any(!is.finite(stage1$par))) {
+      stop("Non-finite BFGS result for ", key)
+    }
+    # Match the primary analysis's second-stage damped Newton refinement.
+    current <- stage1$par
+    for (iteration in seq_len(5L)) {
+      sdr <- tryCatch(sdreport(obj, par.fixed = current, bias.correct = FALSE),
+                      error = function(e) NULL)
+      if (is.null(sdr) || !isTRUE(sdr$pdHess)) break
+      H <- tryCatch(solve(sdr$cov.fixed), error = function(e) NULL)
+      if (is.null(H)) break
+      grad <- obj$gr(current)
+      step <- tryCatch(solve(H, grad), error = function(e) NULL)
+      if (is.null(step) || any(!is.finite(step))) break
+      scaled <- grad / sqrt(pmax(diag(H), .Machine$double.eps))
+      if (max(abs(scaled)) < 0.01 && max(abs(step)) < 0.001) break
+      alpha <- 1
+      accepted <- FALSE
+      while (alpha >= 1 / 128) {
+        trial <- current - alpha * step
+        val <- tryCatch(obj$fn(trial), error = function(e) NA_real_)
+        if (is.finite(val) && val < obj$fn(current)) {
+          current <- trial
+          accepted <- TRUE
+          break
+        }
+        alpha <- alpha / 2
+      }
+      if (!accepted) break
+    }
+    candidates <- list(stage1$par, current)
+    objectives <- vapply(candidates, obj$fn, numeric(1))
+    fit <- list(par = candidates[[which.min(objectives)]], objective = min(objectives))
+    saveRDS(list(signature = signature, fit = fit), checkpoint)
+  }
+  if (!is.finite(obj$fn(fit$par))) stop("Non-finite reduced fit for ", key)
+  # Require the same strict/pragmatic numerical criteria as the primary model.
+  sdr <- tryCatch(sdreport(obj, par.fixed = fit$par, bias.correct = FALSE),
+                  error = function(e) NULL)
+  if (is.null(sdr) || !isTRUE(sdr$pdHess)) stop("Non-PD Hessian for ", key)
+  H <- solve(sdr$cov.fixed)
+  g <- obj$gr(fit$par)
+  step <- solve(H, g)
+  scaled <- g / sqrt(pmax(diag(H), .Machine$double.eps))
+  max_score <- max(abs(scaled))
+  max_step <- max(abs(step))
+  status <- if (max_score < 0.01 && max_step < 0.001) "strict" else
+            if (max_score < 0.02 && max_step < 0.01) "pragmatic" else "failed"
+  if (status == "failed") stop("Reduced model ", key, " did not meet convergence criteria; ",
+                               "max scaled score = ", signif(max_score, 4),
+                               "; max Newton step = ", signif(max_step, 4))
+  list(obj = obj, par = fit$par, X = X_reduced, acth = spec$acth,
+       objective = obj$fn(fit$par), status = status,
+       max_score = max_score, max_step = max_step)
+}
+
+fits <- lapply(names(comparisons), function(key) fit_reduced(key, comparisons[[key]]))
+names(fits) <- names(comparisons)
+```
+
+# Calculate R² and incremental contributions
+
+```{r r2-table}
+calculate_r2 <- function(obj, par, X, include_acth) {
+  # Calling fn updates the conditional random-effect modes in last.par.best.
+  obj$fn(par)
+  parts <- obj$env$parList(obj$env$last.par.best)
+  if (length(parts$q) != length(crows)) stop("Unexpected censored ACTH latent vector length.")
+  latent_log_acth <- log(dat$acth)
+  if (length(left_rows)) latent_log_acth[left_rows] <- latent_log_acth[left_rows] - exp(parts$q[seq_along(left_rows)])
+  if (length(right_rows)) {
+    idx <- length(left_rows) + seq_along(right_rows)
+    latent_log_acth[right_rows] <- latent_log_acth[right_rows] + exp(parts$q[idx])
+  }
+  eta <- drop(X %*% parts$beta_y)
+  if (include_acth) {
+    eta <- eta + parts$beta_acth * ((latent_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE)
+  }
+  vf <- var(eta)
+  va <- exp(2 * parts$log_tau_y)
+  vr <- exp(2 * parts$log_sigma_y)
+  denominator <- vf + va + vr
+  if (any(!is.finite(c(vf, va, vr, denominator))) || denominator <= 0) {
+    stop("Invalid variance decomposition")
+  }
+  c(marginal = vf / denominator, conditional = (vf + va) / denominator,
+    fixed_variance = vf, animal_variance = va, residual_variance = vr)
+}
+
+full_r2 <- calculate_r2(full_obj, full_par, Xy, TRUE)
+reduced_r2 <- lapply(fits, function(f) calculate_r2(f$obj, f$par, f$X, f$acth))
+
+results <- data.frame(
+  Component = c("Full model", vapply(comparisons, `[[`, character(1), "label")),
+  Model = c("Full", paste0("Without ", names(comparisons))),
+  Marginal_R2 = c(full_r2["marginal"], vapply(reduced_r2, `[[`, numeric(1), "marginal")),
+  Conditional_R2 = c(full_r2["conditional"], rep(NA_real_, length(reduced_r2))),
+  Delta_R2 = c(NA_real_, vapply(reduced_r2, function(r) full_r2["marginal"] - r["marginal"], numeric(1))),
+  stringsAsFactors = FALSE
+)
+# Include all component variances and reduced-model convergence checks in the
+# full-precision analytical CSV; publication table remains compact.
+diagnostics <- data.frame(
+  Model = c("Full", names(fits)),
+  Fixed_predictor_variance = c(full_r2["fixed_variance"], vapply(reduced_r2, `[[`, numeric(1), "fixed_variance")),
+  Animal_intercept_variance = c(full_r2["animal_variance"], vapply(reduced_r2, `[[`, numeric(1), "animal_variance")),
+  Residual_variance = c(full_r2["residual_variance"], vapply(reduced_r2, `[[`, numeric(1), "residual_variance")),
+  Objective = c(full_obj$fn(full_par), vapply(fits, `[[`, numeric(1), "objective")),
+  Convergence = c("primary checkpoint", vapply(fits, `[[`, character(1), "status")),
+  stringsAsFactors = FALSE
+)
+write.csv(results, out("partial_r2_results.csv"), row.names = FALSE, na = "")
+write.csv(diagnostics, out("partial_r2_diagnostics.csv"), row.names = FALSE)
+
+publication <- data.frame(
+  Component = results$Component,
+  `Marginal R²` = ifelse(is.na(results$Marginal_R2), "", sprintf("%.3f", results$Marginal_R2)),
+  `Conditional R²` = ifelse(is.na(results$Conditional_R2), "", sprintf("%.3f", results$Conditional_R2)),
+  `ΔR²` = ifelse(is.na(results$Delta_R2), "", sprintf("%.3f", results$Delta_R2)),
+  check.names = FALSE
+)
+knitr::kable(publication, booktabs = TRUE, align = c("l", "r", "r", "r"))
+```
+
+**Table caption.** Marginal and conditional R² of the full joint censored lognormal mixed-effects insulin model and incremental marginal R² (ΔR²) for reduced-model comparisons. ΔR² is the difference between the full and reduced marginal R² estimates. Season and sex comparisons each remove the corresponding main effect **and** its interaction; the interaction comparison removes only the interaction. R² estimates describe latent log-insulin variability using fitted conditional modes for censored ACTH. Contributions are overlapping, descriptive model comparisons and are not causal or additive. No confidence intervals were calculated.
+
+The table and diagnostic CSVs are saved in `Outputs/analysis_outputs_tmb_acth_age_breed/`.
