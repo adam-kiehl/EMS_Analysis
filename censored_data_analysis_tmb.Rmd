@@ -25,7 +25,7 @@ All draft table and figure captions are Markdown paragraphs outside R chunks. Th
 
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
-Insulin and ACTH were jointly modeled using censored lognormal mixed-effects regressions, with separate animal-level random intercepts. The insulin model included season, sex, their interaction, breed, and standardized log-ACTH as predictors. The ACTH submodel included season, sex, and age.
+Insulin and ACTH were jointly modeled using censored lognormal mixed-effects regressions, with separate animal-level random intercepts. The insulin model included season, sex, their interaction, breed, standardized age, and standardized log-ACTH as predictors. The ACTH submodel included season, sex, and standardized age.
 
 The principal estimands are:
 
@@ -268,13 +268,13 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 The following section constructs the existing insulin and ACTH design matrices and compiles the joint likelihood. The generated C++ file and fitted-model checkpoint are saved as analysis artifacts.
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
-Xy <- model.matrix(~ season * sex + breed, dat)
 # Center and standardize age for numerical conditioning; no observations change.
 AGE_MEAN <- mean(dat$age)
 AGE_SD <- sd(dat$age)
 if (!is.finite(AGE_SD) || AGE_SD <= 0) stop("Age has zero or invalid standard deviation.")
 dat$age_scaled <- (dat$age - AGE_MEAN) / AGE_SD
-message(sprintf("ACTH age standardization: mean = %.6f; SD = %.6f years", AGE_MEAN, AGE_SD))
+message(sprintf("Age standardization (both submodels): mean = %.6f; SD = %.6f years", AGE_MEAN, AGE_SD))
+Xy <- model.matrix(~ season * sex + breed + age_scaled, dat)
 Xx <- model.matrix(~ season + sex + age_scaled, dat)
 left_rows <- which(dat$acth_censor == "left")
 right_rows <- which(dat$acth_censor == "right")
@@ -369,7 +369,7 @@ invisible(capture.output(
 
 # Fit and validate the model
 
-Age is standardized in the ACTH design matrix for numerical conditioning. The TMB marginal likelihood is optimized with BFGS followed by up to five damped Newton updates. The Hessian is recalculated after accepted updates, and backtracking prevents objective increases. The model, Laplace approximation, and convergence thresholds are unchanged.
+Age is standardized in both the insulin and ACTH design matrices for numerical conditioning. The TMB marginal likelihood is optimized with BFGS followed by up to five damped Newton updates. The Hessian is recalculated after accepted updates, and backtracking prevents objective increases. The model, Laplace approximation, and convergence thresholds are unchanged.
 
 **Internal diagnostic table: Largest information-scaled fixed-parameter scores.** The ten largest absolute information-scaled scores, with parameter estimates, raw gradients, and Newton steps.
 
@@ -1132,14 +1132,16 @@ format_ratio_table <- function(x, stratum = NULL) {
 }
 ```
 
-For each season-by-sex cell, conditional median insulin is standardized over the empirical joint distribution of fitted ACTH values and patient breed in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
+For each season-by-sex cell, conditional median insulin is standardized over the empirical joint distribution of fitted ACTH values, patient breed, and age in the analysis dataset. Season-specific results are additionally standardized over the observed sex distribution, and sex-specific results over the observed season distribution. Hyperinsulinemia probabilities describe a new observation from a randomly selected animal and therefore include both residual and animal-intercept variance.
 
 ```{r standardized-estimands}
 cell_grid <- make_cell_grid(dat)
 # Use the reference breed for the cell baseline; add each observed breed's
-# fitted effect when averaging over the empirical ACTH/breed distribution.
+# fitted effect when averaging over the empirical ACTH/breed/age distribution.
 cell_grid$breed <- factor(levels(dat$breed)[1L], levels = levels(dat$breed))
-cell_design <- model.matrix(~ season * sex + breed, data = cell_grid)
+# Age is zero at the baseline and averaged jointly with ACTH and breed below.
+cell_grid$age_scaled <- 0
+cell_design <- model.matrix(~ season * sex + breed + age_scaled, data = cell_grid)
 cell_design <- cell_design[, colnames(Xy), drop = FALSE]
 breed_columns <- grep("^breed", colnames(Xy))
 breed_grid <- data.frame(breed = factor(levels(dat$breed), levels = levels(dat$breed)))
@@ -1156,6 +1158,10 @@ breed_eta_hat <- if (length(breed_columns)) {
   rep(0, nlevels(dat$breed))
 }
 breed_index <- as.integer(dat$breed)
+age_column <- match("age_scaled", colnames(Xy))
+stopifnot(!is.na(age_column))
+age_beta_sim <- beta_y_sim[, age_column]
+age_beta_hat <- beta_y_hat[age_column]
 cell_ids <- cell_grid$cell_id
 
 base_eta_sim <- beta_y_sim %*% t(cell_design)
@@ -1177,7 +1183,8 @@ for (chunk_number in seq_along(acth_starts)) {
   index <- first:min(first + ACTH_CHUNK_SIZE - 1L, length(z_acth))
 
   acth_eta_sim <- outer(beta_acth_sim, z_acth[index], "*")
-  covariate_eta_sim <- acth_eta_sim + breed_eta_sim[, breed_index[index], drop = FALSE]
+  age_eta_sim <- outer(age_beta_sim, dat$age_scaled[index], "*")
+  covariate_eta_sim <- acth_eta_sim + age_eta_sim + breed_eta_sim[, breed_index[index], drop = FALSE]
   median_multiplier_sim <- median_multiplier_sim + rowSums(exp(covariate_eta_sim))
   for (cell in seq_len(nrow(cell_grid))) {
     mu_sim <- sweep(covariate_eta_sim, 1L, base_eta_sim[, cell], "+")
@@ -1185,7 +1192,8 @@ for (chunk_number in seq_along(acth_starts)) {
     hyper_sim[, cell] <- hyper_sim[, cell] + rowSums(pnorm(z_cut_sim, lower.tail = FALSE))
   }
 
-  acth_eta_hat <- beta_acth_hat * z_acth[index] + breed_eta_hat[breed_index[index]]
+  acth_eta_hat <- beta_acth_hat * z_acth[index] +
+    age_beta_hat * dat$age_scaled[index] + breed_eta_hat[breed_index[index]]
   median_multiplier_hat_sum <- median_multiplier_hat_sum + sum(exp(acth_eta_hat))
   for (cell in seq_len(nrow(cell_grid))) {
     z_cut_hat <- (log(HYPERINSULINEMIA_CUTOFF) - (base_eta_hat[cell] + acth_eta_hat)) / total_sd_hat
@@ -1213,7 +1221,7 @@ sex_median_hat <- weighted_group_values(cell_median_hat, cell_grid, "sex", seaso
 
 ## Season predicted medians
 
-**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Season-specific estimates are additionally averaged over the observed sex distribution.
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH, breed, and age in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Season-specific estimates are additionally averaged over the observed sex distribution.
 
 ```{r season-medians}
 predicted_medians_by_season <- bind_cols(
@@ -1234,7 +1242,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season. Points indicate maximum-likelihood estimates and error bars indicate 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed sex distribution; censored ACTH values use fitted conditional modes.
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season. Points indicate maximum-likelihood estimates and error bars indicate 95% CIs. Predictions average over the empirical ACTH, breed, and age distribution and the observed sex distribution; censored ACTH values use fitted conditional modes.
 
 ```{r season-medians-figure}
 season_medians_plot <- ggplot(
@@ -1254,7 +1262,7 @@ save_and_print_plot(season_medians_plot, "predicted_medians_by_season.tiff")
 
 ## Sex predicted medians
 
-**Draft table caption.** Standardized predicted median insulin (µIU/mL) by sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Sex-specific estimates are additionally averaged over the observed season distribution.
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH, breed, and age in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Sex-specific estimates are additionally averaged over the observed season distribution.
 
 ```{r sex-medians}
 predicted_medians_by_sex <- bind_cols(
@@ -1275,7 +1283,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by sex. Points show maximum-likelihood estimates and vertical error bars show 95% CIs. Predictions average over the empirical ACTH and breed distribution and the observed season distribution; censored ACTH values use fitted conditional modes.
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by sex. Points show maximum-likelihood estimates and vertical error bars show 95% CIs. Predictions average over the empirical ACTH, breed, and age distribution and the observed season distribution; censored ACTH values use fitted conditional modes.
 
 ```{r sex-medians-figure}
 sex_medians_plot <- ggplot(
@@ -1295,7 +1303,7 @@ save_and_print_plot(sex_medians_plot, "predicted_medians_by_sex.tiff")
 
 ## Season-by-sex predicted medians
 
-**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH and breed in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Estimates are calculated separately for each season-by-sex combination.
+**Draft table caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Predicted values are averages of conditional median insulin concentrations over the empirical joint distribution of ACTH, breed, and age in the analysis dataset, rather than raw group medians or arithmetic means. Point estimates are plug-in maximum-likelihood estimates; 95% confidence intervals (CIs) propagate the joint fixed-parameter covariance through the standardization using asymptotic multivariate-normal simulations. Censored ACTH measurements are represented by fitted conditional modes. Estimates are calculated separately for each season-by-sex combination.
 
 ```{r cell-medians}
 predicted_medians_by_cell <- bind_cols(
@@ -1317,7 +1325,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Colored points represent sex categories; error bars show 95% CIs. Each estimate is standardized over the empirical ACTH and breed distribution, with censored ACTH represented by fitted conditional modes.
+**Draft figure caption.** Standardized predicted median insulin (µIU/mL) by season and sex. Colored points represent sex categories; error bars show 95% CIs. Each estimate is standardized over the empirical ACTH, breed, and age distribution, with censored ACTH represented by fitted conditional modes.
 
 ```{r cell-medians-figure}
 cell_medians_plot <- ggplot(
@@ -1357,7 +1365,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across seasons. Points show ratios of maximum-likelihood estimates and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named season. Estimates are standardized over ACTH, breed, and the observed sex distribution.
+**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across seasons. Points show ratios of maximum-likelihood estimates and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named season. Estimates are standardized over ACTH, breed, age, and the observed sex distribution.
 
 ```{r season-ratios-figure}
 season_ratios_plot <- ggplot(season_ratios, aes(factor(contrast, levels = rev(unique(contrast))), ratio)) +
@@ -1389,7 +1397,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across sex categories. Points show ratios and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named sex category. Estimates are standardized over ACTH, breed, and the observed season distribution.
+**Draft figure caption.** Pairwise ratios of standardized predicted median insulin across sex categories. Points show ratios and bars show 95% CIs. The logarithmic ratio axis has a dashed null reference at 1; ratios above 1 indicate higher insulin in the first named sex category. Estimates are standardized over ACTH, breed, age, and the observed season distribution.
 
 ```{r sex-ratios-figure}
 sex_ratios_plot <- ggplot(sex_ratios, aes(factor(contrast, levels = rev(unique(contrast))), ratio)) +
@@ -1422,6 +1430,8 @@ season_within_sex_ratios <- bind_rows(lapply(levels(dat$sex), function(sex_level
     numerator_label = "numerator_season", denominator_label = "denominator_season"
   )
 }))
+# Adjust across all contrasts in this table, not separately within strata.
+season_within_sex_ratios$p_value_holm <- p.adjust(season_within_sex_ratios$p_value, method = "holm")
 write_and_print(
   format_ratio_table(season_within_sex_ratios, "sex"),
   "pairwise_season_within_sex_ratios.csv", "Season ratios within sex",
@@ -1429,7 +1439,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Pairwise season ratios of standardized predicted median insulin within each sex category. Each panel displays the same ordered season contrasts. Points and bars represent ratios and 95% CIs; the dashed line at 1 denotes equality. The ratio axis is logarithmic. Predictions are standardized over empirical ACTH and breed distributions.
+**Draft figure caption.** Pairwise season ratios of standardized predicted median insulin within each sex category. Each panel displays the same ordered season contrasts. Points and bars represent ratios and 95% CIs; the dashed line at 1 denotes equality. The ratio axis is logarithmic. Predictions are standardized over empirical ACTH, breed, and age distributions.
 
 ```{r season-within-sex-ratios-figure}
 season_within_sex_plot <- ggplot(
@@ -1468,6 +1478,8 @@ sex_within_season_ratios <- bind_rows(lapply(levels(dat$season), function(season
     numerator_label = "numerator_sex", denominator_label = "denominator_sex"
   )
 }))
+# Adjust across all contrasts in this table, not separately within strata.
+sex_within_season_ratios$p_value_holm <- p.adjust(sex_within_season_ratios$p_value, method = "holm")
 write_and_print(
   format_ratio_table(sex_within_season_ratios, "season"),
   "pairwise_sex_within_season_ratios.csv", "Sex ratios within season",
@@ -1477,7 +1489,7 @@ write_and_print(
 # Abbreviations are for plotted labels only; CSV contrasts and ratios are unchanged.
 ```
 
-**Draft figure caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each panel uses the same contrast order and common axes; sex categories are abbreviated MI, MC, FI, and FS. Points and bars show ratios and 95% CIs on a logarithmic axis, with the dashed line at 1 indicating equality. Predictions are standardized over empirical ACTH and breed distributions.
+**Draft figure caption.** Pairwise sex-category ratios of standardized predicted median insulin within each season. Each panel uses the same contrast order and common axes; sex categories are abbreviated MI, MC, FI, and FS. Points and bars show ratios and 95% CIs on a logarithmic axis, with the dashed line at 1 indicating equality. Predictions are standardized over empirical ACTH, breed, and age distributions.
 
 ```{r sex-within-season-ratios-figure}
 sex_within_season_plot <- ggplot(
@@ -1514,7 +1526,7 @@ save_and_print_plot(sex_within_season_plot, "pairwise_sex_within_season_ratios.t
 
 The model-based probability is a population-level prediction that incorporates both insulin residual variance and animal-intercept variance. The dashed reference in the figure is an observed sample proportion; the two summaries are not directly standardized in the same way. The cutoff and observed-rate calculation are unchanged.
 
-**Draft table caption.** Model-predicted probability (%) of hyperinsulinemia by season and sex, defined as insulin exceeding 40 µIU/mL. Estimates are standardized over the empirical ACTH and breed distribution; predictions for a new observation include both insulin residual and animal-intercept variability. Intervals are 95% asymptotic CIs, not credible intervals.
+**Draft table caption.** Model-predicted probability (%) of hyperinsulinemia by season and sex, defined as insulin exceeding 40 µIU/mL. Estimates are standardized over the empirical ACTH, breed, and age distribution; predictions for a new observation include both insulin residual and animal-intercept variability. Intervals are 95% asymptotic CIs, not credible intervals.
 
 ```{r hyperinsulinemia}
 # Observed hyperinsulinemia includes any right-censored insulin result (">"),
@@ -1549,7 +1561,7 @@ write_and_print(
 )
 ```
 
-**Draft figure caption.** Model-predicted hyperinsulinemia probability by season and sex, with hyperinsulinemia defined as insulin exceeding 40 µIU/mL. Points are maximum-likelihood predictions and bars are 95% CIs, standardized over empirical ACTH and breed distributions and including residual and animal-intercept variability. The dashed horizontal line is the overall observed proportion in the analysis dataset, which is not standardized in the same way as the predictions; right-censored insulin results count as observed hyperinsulinemia under the script’s definition.
+**Draft figure caption.** Model-predicted hyperinsulinemia probability by season and sex, with hyperinsulinemia defined as insulin exceeding 40 µIU/mL. Points are maximum-likelihood predictions and bars are 95% CIs, standardized over empirical ACTH, breed, and age distributions and including residual and animal-intercept variability. The dashed horizontal line is the overall observed proportion in the analysis dataset, which is not standardized in the same way as the predictions; right-censored insulin results count as observed hyperinsulinemia under the script’s definition.
 
 ```{r hyperinsulinemia-figure}
 hyperinsulinemia_plot <- ggplot(
@@ -1585,7 +1597,9 @@ save_and_print_plot(hyperinsulinemia_plot, "hyperinsulinemia_by_season_sex.tiff"
 # Exact observations remain unchanged; censored insulin uses conditional means;
 # censored ACTH uses the existing fitted latent reconstruction.
 
-acth_reconstructed <- exp(latent_log_acth)
+acth_reconstructed <- dat$acth
+censored_acth <- dat$acth_censor != "none"
+acth_reconstructed[censored_acth] <- exp(latent_log_acth[censored_acth])
 insulin_reconstructed <- dat$insulin
 
 mu_insulin <- as.vector(
@@ -1854,9 +1868,9 @@ save_and_print_plot(supp_violin_season_plot,
 
 # Interpretation notes
 
-The insulin coefficients are on the log-median scale. Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
+The insulin coefficients are on the log-median scale. Age enters both submodels as a standardized main effect (per 1 SD of age). Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
 
-Predicted medians are population-standardized averages of conditional medians over the empirical joint ACTH and breed distribution, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
+Predicted medians are population-standardized averages of conditional medians over the empirical joint ACTH, breed, and age distribution, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
 
 The hyperinsulinemia estimand is the model-implied probability that insulin exceeds the configured cutoff for a new observation from a randomly selected animal. It includes both insulin residual variation and animal-intercept variation. Its reported interval is a confidence interval, not a credible interval.
 
