@@ -6,6 +6,7 @@ output:
   pdf_document:
     toc: true
     toc_depth: '3'
+    latex_engine: xelatex
   html_document:
     toc: true
     toc_depth: 3
@@ -698,9 +699,9 @@ coef_display <- coef_table |>
   transmute(
     Model,
     Predictor,
-    `Coefficient (β)` = sprintf("%.3f", Estimate),
-    `SE` = sprintf("%.3f", SE),
-    `Exp(β) (95% CI)` = sprintf(
+    `Estimate (log scale)` = sprintf("%.3f", Estimate),
+    `Standard error` = sprintf("%.3f", SE),
+    `Exponentiated estimate (95% CI)` = sprintf(
       "%.2f (%.2f–%.2f)",
       ratio, ratio_lower, ratio_upper
     ),
@@ -1251,6 +1252,7 @@ season_medians_plot <- ggplot(
 ) +
   geom_errorbar(aes(ymin = lo95, ymax = hi95), width = 0.12, linewidth = 0.75) +
   geom_point(size = 3) +
+  scale_x_discrete(limits = c("Spring", "Summer", "Fall", "Winter")) +
   scale_color_manual(values = plot_colors, guide = "none") +
   labs(
     title = "Standardized predicted median insulin by season",
@@ -1833,10 +1835,10 @@ supp_violin_sex_plot <- ggplot(
   facet_wrap(~season, nrow = 1) +
   scale_fill_manual(values = plot_colors, guide = "none") +
   scale_x_discrete(labels = c(
-    "Castrated males" = "Castrated\nmales",
-    "Intact females" = "Intact\nfemales",
-    "Intact males" = "Intact\nmales",
-    "Spayed females" = "Spayed\nfemales"
+    "Castrated males" = "MC",
+    "Intact females" = "FI",
+    "Intact males" = "MI",
+    "Spayed females" = "FS"
   )) +
   labs(x = NULL, y = "ln(Insulin [µIU/mL])") +
   publication_theme(10) +
@@ -1859,7 +1861,7 @@ supp_violin_season_plot <- ggplot(
   scale_fill_manual(values = plot_colors, guide = "none") +
   labs(x = NULL, y = "ln(Insulin [µIU/mL])") +
   publication_theme(10) +
-  theme(axis.text.x = element_text(size = 8))
+  theme(axis.text.x = element_text(size = 8, angle = 45, hjust = 1))
 save_and_print_plot(supp_violin_season_plot,
   "supplemental_violin_season_within_sex.tiff",
   width = 11, height = 4.5
