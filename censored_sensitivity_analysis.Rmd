@@ -25,7 +25,7 @@ Compare standardized predicted median insulin under three treatments of censorin
 2. **Boundary-imputed:** replace each censored insulin and ACTH value by its reported assay limit and treat it as exact.
 3. **Exact-assay complete-case:** fit only records with exact insulin **and** exact ACTH.
 
-All three fits retain the original joint lognormal random-intercept structure: insulin ~ season * sex + breed + standardized log-ACTH, and log-ACTH ~ season + sex + standardized age. The original exact-ACTH centering and scaling are used for all fits. The same full, covariate-complete population, breed distribution, and marginal season/sex weights are used for all predictions. For the censored fit, censored ACTH values in the prediction population use fitted conditional modes; for the other two fits, censored ACTH values in that population are represented by their assay limits. Thus, the comparison changes ACTH representation as well as fitting treatment, an acknowledged limitation.
+All three fits retain the original joint lognormal random-intercept structure: insulin ~ season * sex + breed + standardized age + linear and quadratic standardized log-ACTH, and log-ACTH ~ season + sex + standardized age. The original exact-ACTH centering and scaling are used for all fits. The same full, covariate-complete population, joint ACTH/breed/age distribution, and marginal season/sex weights are used for all predictions. For the censored fit, censored ACTH values in the prediction population use fitted conditional modes; for the other two fits, censored ACTH values in that population are represented by their assay limits. Thus, the comparison changes ACTH representation as well as fitting treatment, an acknowledged limitation.
 
 These are **averages of conditional predicted medians**, as in the primary analysis, not medians of a mixture distribution. This exploratory analysis reports point estimates only, without formal tests or confidence intervals. The three tables and three TIFF figures are exported to `Outputs/sensitivity_outputs/`, along with a compact fit summary and checkpoints for the two alternative fits. The primary analysis output files are not modified.
 
@@ -147,7 +147,7 @@ template<class Type> Type objective_function<Type>::operator() () {
  DATA_MATRIX(Xy); DATA_MATRIX(Xx); DATA_IVECTOR(animal);
  DATA_VECTOR(log_insulin); DATA_IVECTOR(insulin_cens); DATA_VECTOR(log_acth_limit);
  DATA_IVECTOR(acth_cens); DATA_IVECTOR(cens_pos); DATA_SCALAR(log_acth_center); DATA_SCALAR(log_acth_scale);
- PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER_VECTOR(beta_x);
+ PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER(beta_acth_quad); PARAMETER_VECTOR(beta_x);
  PARAMETER(log_sigma_y); PARAMETER(log_sigma_x); PARAMETER(log_tau_y); PARAMETER(log_tau_x);
  PARAMETER_VECTOR(u_y); PARAMETER_VECTOR(u_x); PARAMETER_VECTOR(q);
  Type sy=exp(log_sigma_y),sx=exp(log_sigma_x),ty=exp(log_tau_y),tx=exp(log_tau_x),nll=0;
@@ -158,13 +158,14 @@ template<class Type> Type objective_function<Type>::operator() () {
   if(acth_cens(i)==1){Type d=exp(q(cens_pos(i)));lx+=d;jac=q(cens_pos(i));}
   Type mux=u_x(animal(i)); for(int k=0;k<Kx;k++) mux+=Xx(i,k)*beta_x(k);
   nll-=dnorm(lx,mux,sx,true); if(acth_cens(i)!=0)nll-=jac;
-  Type muy=u_y(animal(i))+beta_acth*((lx-log_acth_center)/log_acth_scale);
+  Type z_acth=(lx-log_acth_center)/log_acth_scale;
+   Type muy=u_y(animal(i))+beta_acth*z_acth+beta_acth_quad*z_acth*z_acth;
   for(int k=0;k<Ky;k++) muy+=Xy(i,k)*beta_y(k);
   if(insulin_cens(i)==0)nll-=dnorm(log_insulin(i),muy,sy,true);
   else if(insulin_cens(i)==-1)nll-=log(pnorm(log_insulin(i),muy,sy));
   else nll-=log(pnorm(-log_insulin(i),-muy,sy));
  }
- ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
+ ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_acth_quad);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
  return nll;
 }"
 cpp_path <- out("joint_sensitivity_insulin_acth_tmb.cpp")
@@ -196,7 +197,7 @@ invisible(capture.output(TMB::openmp(OPENMP_THREADS, DLL = dll_name)))
 
 ```{r fitting, results='hide'}
 make_inputs <- function(data, censored) {
-  Xy <- model.matrix(~ season * sex + breed, data)
+  Xy <- model.matrix(~ season * sex + breed + age_scaled, data)
   Xx <- model.matrix(~ season + sex + age_scaled, data)
   left_rows <- if (censored) which(data$acth_censor == "left") else integer(0)
   right_rows <- if (censored) which(data$acth_censor == "right") else integer(0)
@@ -219,14 +220,14 @@ make_inputs <- function(data, censored) {
       median(log(data$insulin[if (censored) data$insulin_censor == "none" else rep(TRUE, nrow(data))])),
       rep(0, ncol(Xy) - 1L)
     ),
-    beta_acth = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1L)),
+    beta_acth = 0, beta_acth_quad = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1L)),
     log_sigma_y = log(sd(log(data$insulin[if (censored) data$insulin_censor == "none" else rep(TRUE, nrow(data))]))),
     log_sigma_x = log(LOG_ACTH_SCALE), log_tau_y = log(.25), log_tau_x = log(.25),
     u_y = rep(0, D$J), u_x = rep(0, D$J), q = rep(log(.25), length(crows))
   )
   sig <- list(
     N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
-    insulin_terms = colnames(Xy), acth_terms = colnames(Xx),
+    insulin_terms = colnames(Xy), insulin_acth_form = "linear_plus_quadratic_standardized_log_acth", acth_terms = colnames(Xx),
     breed_levels = levels(dat$breed),
     age_standardization = c(AGE_MEAN, AGE_SD)
   )
@@ -275,7 +276,8 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
   primary_signature <- list(
     N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx,
     nq = length(P$q), names = names(obj$par),
-    insulin_terms = colnames(model.matrix(~ season * sex + breed, data)),
+    insulin_acth_form = "linear_plus_quadratic_standardized_log_acth",
+    insulin_terms = colnames(model.matrix(~ season * sex + breed + age_scaled, data)),
     acth_terms = colnames(model.matrix(~ season + sex + age_scaled, data)),
     age_standardization = c(AGE_MEAN, AGE_SD),
     breed_levels = levels(dat$breed)
@@ -423,17 +425,19 @@ fit_one <- function(label, data, censored, checkpoint, allow_saved = TRUE, prima
   fixed_names <- names(opt$par)
   iy <- which(fixed_names == "beta_y")
   ia <- which(fixed_names == "beta_acth")
-  if (length(iy) != ncol(model.matrix(~ season * sex + breed, data)) || length(ia) != 1L) {
+  ia_quad <- which(fixed_names == "beta_acth_quad")
+  if (length(iy) != ncol(model.matrix(~ season * sex + breed + age_scaled, data)) || length(ia) != 1L || length(ia_quad) != 1L) {
     stop(label, ": unexpected fixed-effect parameter layout")
   }
   beta_y <- unname(opt$par[iy])
-  names(beta_y) <- colnames(model.matrix(~ season * sex + breed, data))
+  names(beta_y) <- colnames(model.matrix(~ season * sex + breed + age_scaled, data))
   beta_acth <- unname(opt$par[ia])
+  beta_acth_quad <- unname(opt$par[ia_quad])
   if (all(abs(beta_y[-1L]) < 1e-10)) {
     warning(label, ": all non-intercept insulin coefficients are effectively zero; inspect the fitted model")
   }
   list(
-    label = label, beta_y = beta_y, beta_acth = beta_acth,
+    label = label, beta_y = beta_y, beta_acth = beta_acth, beta_acth_quad = beta_acth_quad,
     q = full$q, left_rows = inputs$left_rows, right_rows = inputs$right_rows,
     N = nrow(data), J = D$J, objective = opt$objective,
     optimizer_code = opt$convergence, scaled_score = scaled,
@@ -476,7 +480,7 @@ write.csv(fit_summary, out("fit_summary.csv"), row.names = FALSE)
 
 # Common-population standardized predictions
 
-For each season-by-sex cell, we average `exp(linear predictor)` over the empirical **joint** ACTH and breed distribution of the full analysis cohort. Sex-only and season-only predictions then average cell estimates using the **full-cohort** season and sex proportions, respectively. All random intercepts are set to zero, matching the primary predicted-median estimand.
+For each season-by-sex cell, we average `exp(linear predictor)` over the empirical **joint** ACTH, breed, and age distribution of the full analysis cohort. Sex-only and season-only predictions then average cell estimates using the **full-cohort** season and sex proportions, respectively. All random intercepts are set to zero, matching the primary predicted-median estimand.
 
 ```{r predictions}
 cell_grid <- expand.grid(
@@ -486,12 +490,13 @@ cell_grid <- expand.grid(
   mutate(
     season = factor(season, levels = levels(dat$season)),
     sex = factor(sex, levels = levels(dat$sex)),
-    breed = factor(levels(dat$breed)[1L], levels = levels(dat$breed))
+    breed = factor(levels(dat$breed)[1L], levels = levels(dat$breed)),
+    age_scaled = 0
   )
-cell_design <- model.matrix(~ season * sex + breed, cell_grid)
+cell_design <- model.matrix(~ season * sex + breed + age_scaled, cell_grid)
 # The breed main effect is included separately in the common-population average.
 breed_design <- model.matrix(~breed, data = data.frame(breed = dat$breed))
-all_design <- model.matrix(~ season * sex + breed, dat)
+all_design <- model.matrix(~ season * sex + breed + age_scaled, dat)
 breed_cols <- grep("^breed", colnames(all_design))
 season_weights <- prop.table(table(dat$season))
 sex_weights <- prop.table(table(dat$sex))
@@ -516,7 +521,10 @@ get_cell_predictions <- function(fit, log_acth) {
     rep(0, nrow(dat))
   }
   z <- (log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE
-  multiplier <- mean(exp(fit$beta_acth * z + breed_effect))
+  age_col <- match("age_scaled", names(fit$beta_y))
+  if (is.na(age_col)) stop(fit$label, ": standardized age coefficient missing")
+  multiplier <- mean(exp(fit$beta_acth * z + fit$beta_acth_quad * z^2 +
+    fit$beta_y[age_col] * dat$age_scaled + breed_effect))
   cell_grid |>
     transmute(
       Season = as.character(season), Sex = as.character(sex),
