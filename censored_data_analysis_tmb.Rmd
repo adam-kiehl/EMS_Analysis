@@ -26,7 +26,7 @@ All draft table and figure captions are Markdown paragraphs outside R chunks. Th
 
 This analysis fits a joint frequentist model for insulin and baseline ACTH when either assay may be left censored, right censored, or observed exactly. The model is implemented in Template Model Builder (TMB) and estimated by maximum likelihood, with Laplace approximation used to integrate over animal-level random effects and latent censored ACTH values.
 
-Insulin and ACTH were jointly modeled using censored lognormal mixed-effects regressions, with separate animal-level random intercepts. The insulin model included season, sex, their interaction, breed, standardized age, and standardized log-ACTH as predictors. The ACTH submodel included season, sex, and standardized age.
+Insulin and ACTH were jointly modeled using censored lognormal mixed-effects regressions, with separate animal-level random intercepts. The insulin model included season, sex, their interaction, breed, standardized age, and linear and quadratic standardized log-ACTH as predictors. The ACTH submodel included season, sex, and standardized age.
 
 The principal estimands are:
 
@@ -266,7 +266,7 @@ write.csv(acth_censoring_table, out("acth_censoring_contingency_table.csv"), row
 
 # Design matrices and TMB model
 
-The following section constructs the existing insulin and ACTH design matrices and compiles the joint likelihood. The generated C++ file and fitted-model checkpoint are saved as analysis artifacts.
+The following section constructs the insulin and ACTH design matrices and compiles the joint likelihood. The insulin submodel includes linear and quadratic terms for standardized log-ACTH; the ACTH submodel is unchanged. The generated C++ file and fitted-model checkpoint are saved as analysis artifacts.
 
 ```{r model, results="hide", message=FALSE, warning=FALSE}
 # Center and standardize age for numerical conditioning; no observations change.
@@ -290,7 +290,7 @@ D <- list(
 )
 P <- list(
   beta_y = c(median(log(dat$insulin[dat$insulin_censor == "none"])), rep(0, ncol(Xy) - 1)),
-  beta_acth = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1)),
+  beta_acth = 0, beta_acth_quad = 0, beta_x = c(LOG_ACTH_CENTER, rep(0, ncol(Xx) - 1)),
   log_sigma_y = log(sd(log(dat$insulin[dat$insulin_censor == "none"]))), log_sigma_x = log(LOG_ACTH_SCALE),
   log_tau_y = log(.25), log_tau_x = log(.25), u_y = rep(0, D$J), u_x = rep(0, D$J), q = rep(log(.25), length(crows))
 )
@@ -301,7 +301,7 @@ template<class Type> Type objective_function<Type>::operator() () {
  DATA_MATRIX(Xy); DATA_MATRIX(Xx); DATA_IVECTOR(animal);
  DATA_VECTOR(log_insulin); DATA_IVECTOR(insulin_cens); DATA_VECTOR(log_acth_limit);
  DATA_IVECTOR(acth_cens); DATA_IVECTOR(cens_pos); DATA_SCALAR(log_acth_center); DATA_SCALAR(log_acth_scale);
- PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER_VECTOR(beta_x);
+ PARAMETER_VECTOR(beta_y); PARAMETER(beta_acth); PARAMETER(beta_acth_quad); PARAMETER_VECTOR(beta_x);
  PARAMETER(log_sigma_y); PARAMETER(log_sigma_x); PARAMETER(log_tau_y); PARAMETER(log_tau_x);
  PARAMETER_VECTOR(u_y); PARAMETER_VECTOR(u_x); PARAMETER_VECTOR(q);
  Type sy=exp(log_sigma_y),sx=exp(log_sigma_x),ty=exp(log_tau_y),tx=exp(log_tau_x),nll=0;
@@ -312,13 +312,14 @@ template<class Type> Type objective_function<Type>::operator() () {
   if(acth_cens(i)==1){Type d=exp(q(cens_pos(i)));lx+=d;jac=q(cens_pos(i));}
   Type mux=u_x(animal(i)); for(int k=0;k<Kx;k++) mux+=Xx(i,k)*beta_x(k);
   nll-=dnorm(lx,mux,sx,true); if(acth_cens(i)!=0)nll-=jac;
-  Type muy=u_y(animal(i))+beta_acth*((lx-log_acth_center)/log_acth_scale);
+  Type z_acth=(lx-log_acth_center)/log_acth_scale;
+    Type muy=u_y(animal(i))+beta_acth*z_acth+beta_acth_quad*z_acth*z_acth;
   for(int k=0;k<Ky;k++) muy+=Xy(i,k)*beta_y(k);
   if(insulin_cens(i)==0)nll-=dnorm(log_insulin(i),muy,sy,true);
   else if(insulin_cens(i)==-1)nll-=log(pnorm(log_insulin(i),muy,sy));
   else nll-=log(pnorm(-log_insulin(i),-muy,sy));
  }
- ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
+ ADREPORT(beta_y);ADREPORT(beta_acth);ADREPORT(beta_acth_quad);ADREPORT(beta_x);ADREPORT(sy);ADREPORT(sx);ADREPORT(ty);ADREPORT(tx);
  return nll;
 }"
 writeLines(cpp, out("joint_censored_insulin_acth_tmb.cpp"))
@@ -387,7 +388,7 @@ obj <- MakeADFun(
 FIT_RDS <- out("tmb_fit.rds")
 sig <- list(
   N = D$N, J = D$J, Ky = D$Ky, Kx = D$Kx, nq = length(P$q),
-  names = names(obj$par), insulin_terms = colnames(Xy),
+  names = names(obj$par), insulin_acth_form = "linear_plus_quadratic_standardized_log_acth", insulin_terms = colnames(Xy),
   acth_terms = colnames(Xx), age_standardization = c(AGE_MEAN, AGE_SD),
   breed_levels = levels(dat$breed)
 )
@@ -598,7 +599,7 @@ saveRDS(list(opt = opt, signature = sig, diagnostics = diag_table), FIT_RDS)
 
 **Suggested table caption:**
 
-*Supplementary Table S1. Fixed-effect coefficient estimates from joint censored lognormal mixed-effects regression models of insulin and ACTH.* Coefficients are reported on the logarithmic scale. Exponentiated coefficients represent multiplicative changes in the conditional median outcome, with 95% Wald confidence intervals. ACTH is standardized using the mean and standard deviation of log-ACTH among uncensored observations; age is standardized using the analysis dataset. Season, sex, and breed are categorical predictors. Season-by-sex interaction coefficients represent departures from the corresponding additive effects.
+*Supplementary Table S1. Fixed-effect coefficient estimates from joint censored lognormal mixed-effects regression models of insulin and ACTH.* Coefficients are reported on the logarithmic scale. Exponentiated coefficients represent multiplicative changes in the conditional median outcome, with 95% Wald confidence intervals. ACTH enters the insulin model as linear and squared standardized log-ACTH, using the mean and standard deviation of log-ACTH among uncensored observations; age is standardized using the analysis dataset. The exponentiated quadratic coefficient is not a constant per-SD multiplicative effect; the ACTH effect depends on its starting value. Season, sex, and breed are categorical predictors. Season-by-sex interaction coefficients represent departures from the corresponding additive effects.
 
 ```{r fixed-effect-coefficients}
 # Extract fixed-effect estimates and covariance matrix.
@@ -608,11 +609,13 @@ fixed_se <- sqrt(diag(sdr$cov.fixed))
 # Identify coefficients for each submodel.
 iy <- which(names(fixed_est) == "beta_y")
 ia <- which(names(fixed_est) == "beta_acth")
+ia_quad <- which(names(fixed_est) == "beta_acth_quad")
 ix <- which(names(fixed_est) == "beta_x")
 
 stopifnot(
   length(iy) == ncol(Xy),
   length(ia) == 1L,
+  length(ia_quad) == 1L,
   length(ix) == ncol(Xx),
   length(fixed_se) == length(fixed_est)
 )
@@ -662,22 +665,25 @@ label_terms <- function(terms) {
 # Assemble coefficient estimates.
 coef_table <- data.frame(
   Model = c(
-    rep("Insulin", length(iy) + 1L),
+    rep("Insulin", length(iy) + 2L),
     rep("ACTH", length(ix))
   ),
   Predictor = c(
     label_terms(colnames(Xy)),
-    "Log-ACTH (per 1 SD)",
+    "Log-ACTH (per 1 SD; linear)",
+    "Standardized log-ACTH squared",
     label_terms(colnames(Xx))
   ),
   Estimate = c(
     fixed_est[iy],
     fixed_est[ia],
+    fixed_est[ia_quad],
     fixed_est[ix]
   ),
   SE = c(
     fixed_se[iy],
     fixed_se[ia],
+    fixed_se[ia_quad],
     fixed_se[ix]
   ),
   stringsAsFactors = FALSE
@@ -723,31 +729,34 @@ knitr::kable(
 )
 ```
 
-These diagnostics integrate over the modeled distribution of animal-level insulin
-random intercepts rather than conditioning on fitted animal intercepts. The
-marginal log-insulin distribution, conditional on the fitted ACTH values and
-fixed covariates, is normal with variance `sigma_y^2 + tau_y^2`. Randomized
-quantile residuals account for insulin censoring. The reference bands are
-constructed by simulating **new animal intercepts and insulin errors**, retaining
-the observed covariates and animal membership. Thus, observations from the same
-animal remain correlated in each simulated dataset.
+These exploratory diagnostics use marginal randomized quantile residuals for insulin,
+integrating over the normally distributed animal-level insulin random intercepts
+rather than conditioning on fitted intercepts. Conditional on fixed covariates
+and fitted ACTH values, the marginal log-insulin distribution has variance
+`sigma_y^2 + tau_y^2`. Randomization accommodates censored insulin measurements;
+censored ACTH values are held at fitted conditional modes. These diagnostics
+do not fully assess the joint ACTH-insulin model and are not formal goodness-of-fit tests.
+No simulation-based envelopes are used.
 
-**Scope:** ACTH values censored in the source data are held at their fitted
-conditional modes; this is a marginal diagnostic for the *insulin random
-intercepts*, not a full posterior predictive check of the joint ACTH-insulin
-model. For simulated datasets, censoring is applied at the observed threshold
-only for rows with a recorded censoring limit. Uncensored rows are simulated as
-exact measurements because their assay-specific censoring limits are not known.
-Consequently, reference bands are approximate, particularly if censoring is
-common. These plots are exploratory checks, not formal hypothesis tests.
+**Internal diagnostic figure: Marginal insulin residual Q-Q plot.** Observed randomized
+quantile residuals are compared with theoretical standard-normal quantiles; the
+diagonal line denotes equality. Departures, including those in the tails, are
+interpreted descriptively.
 
-**Internal diagnostic figure: Marginal insulin residual Q-Q plot.** Observed randomized quantile residuals are compared with theoretical normal quantiles. The blue band is a pointwise 95% simulation envelope from 100 datasets; the gray line indicates the normal-reference relationship. Simulations draw new animal intercepts and insulin errors while preserving the observed covariates and animal membership.
+**Internal diagnostic figure: Marginal residuals versus fitted insulin.** Points show
+mean randomized quantile residuals in approximately 20 equal-frequency bins of
+fixed-effects predicted median insulin (µIU/mL; logarithmic horizontal axis).
+The dashed horizontal line denotes zero.
 
-**Internal diagnostic figure: Marginal residuals versus fitted insulin.** Points show mean randomized quantile residuals in approximately 20 bins of fitted fixed-effects median insulin (µIU/mL; logarithmic horizontal axis). The blue band is a pointwise 95% simulation envelope based on 100 datasets; the dashed line marks zero.
+**Internal diagnostic figure: Marginal residuals versus standardized log-ACTH.**
+Points show mean randomized quantile residuals in approximately 20 equal-frequency
+bins of standardized log-ACTH. Exact ACTH observations use their measured values;
+censored ACTH observations use fitted conditional modes. The dashed line denotes zero.
 
-**Internal diagnostic figure: Marginal residuals by season and sex.** Boxplots show randomized quantile residuals for each season within sex. The vertical display is restricted to ±4 for readability, without excluding observations from boxplot calculations; outlier points are suppressed. The dashed line marks zero.
-
-For all three diagnostics, censored ACTH is held at fitted conditional modes, and simulation envelopes approximate the marginal insulin model rather than a full joint posterior predictive distribution. Censoring limits are only known for observations originally recorded as censored. These figures are exploratory internal diagnostics, not formal hypothesis tests.
+**Internal diagnostic figure: Marginal residuals by season and sex.** Boxplots show
+randomized quantile residuals for each season within sex. The vertical display
+is restricted to ±4 for readability, without excluding observations from boxplot
+calculations; outlier points are suppressed. The dashed line denotes zero.
 
 ```{r insulin-marginal-simulation-diagnostics}
 # Recover fitted parameters without refitting the model.
@@ -766,22 +775,22 @@ if (length(right_rows)) {
 }
 
 # Integrate out u_y: log(insulin) ~ N(mu, sigma_y^2 + tau_y^2).
+diag_z_acth <- (diag_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE
 diag_mu <- as.vector(Xy %*% diag_full$beta_y) +
-  diag_full$beta_acth * ((diag_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE)
+  diag_full$beta_acth * diag_z_acth + diag_full$beta_acth_quad * diag_z_acth^2
 diag_sigma <- exp(diag_full$log_sigma_y)
 diag_tau <- exp(diag_full$log_tau_y)
 diag_sd_marginal <- sqrt(diag_sigma^2 + diag_tau^2)
 diag_bound <- log(dat$insulin)
 diag_left <- dat$insulin_censor == "left"
 diag_right <- dat$insulin_censor == "right"
-diag_animal <- dat$animal + 1L
 if (any(!is.finite(diag_mu)) || any(!is.finite(diag_bound)) ||
   !is.finite(diag_sd_marginal) || diag_sd_marginal <= 0) {
   stop("Invalid fitted marginal insulin distribution.")
 }
 
 # Transform exact and censored observations to randomized normal scores.
-# The same function is applied to observed and simulated observations.
+# Randomization is used only for censored observed insulin values.
 diag_to_residual <- function(log_y, is_left, is_right) {
   prob <- pnorm((log_y - diag_mu) / diag_sd_marginal)
   if (any(is_left)) prob[is_left] <- runif(sum(is_left)) * prob[is_left]
@@ -792,43 +801,9 @@ diag_to_residual <- function(log_y, is_left, is_right) {
   qnorm(pmin(pmax(prob, .Machine$double.eps), 1 - .Machine$double.eps))
 }
 
-# Simulate the full random-intercept structure, not fitted animal intercepts.
-# Simulated censoring is evaluated at the known bound for originally censored
-# rows; the limitation of unknown bounds for exact rows is described above.
-diag_simulate <- function() {
-  u <- rnorm(D$J, sd = diag_tau)
-  latent <- diag_mu + u[diag_animal] + rnorm(nrow(dat), sd = diag_sigma)
-  sim_left <- diag_left & latent <= diag_bound
-  sim_right <- diag_right & latent >= diag_bound
-  reported <- latent
-  reported[sim_left | sim_right] <- diag_bound[sim_left | sim_right]
-  diag_to_residual(reported, sim_left, sim_right)
-}
-
-# Bins of the fixed-effects fitted median, common to observed and simulations.
-diag_fitted <- exp(diag_mu)
-diag_bins <- cut(diag_mu,
-  breaks = unique(quantile(diag_mu, seq(0, 1, length.out = 21), na.rm = TRUE)),
-  include.lowest = TRUE, labels = FALSE
-)
-if (length(unique(diag_bins)) < 2L) stop("Insufficient fitted-value variation for diagnostics.")
-diag_bin_ids <- sort(unique(diag_bins))
-diag_bin_center <- vapply(
-  diag_bin_ids,
-  function(k) exp(median(diag_mu[diag_bins == k])), numeric(1)
-)
-diag_bin_mean <- function(z) {
-  vapply(
-    diag_bin_ids,
-    function(k) mean(z[diag_bins == k]), numeric(1)
-  )
-}
-
-diag_quantiles <- seq(0.01, 0.99, length.out = 99)
-diag_nsim <- 100L
-
-# Restore the RNG exactly: downstream CI draws are unaffected.
-diag_results <- (function() {
+# Draw randomized quantile residuals once with a reproducible local seed.
+# Restore RNG state so downstream confidence-interval simulations are unchanged.
+diag_residual <- (function() {
   had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
   if (had_seed) previous_seed <- get(".Random.seed", envir = .GlobalEnv)
   on.exit({
@@ -839,35 +814,26 @@ diag_results <- (function() {
     }
   })
   set.seed(SEED + 1001L)
-  observed <- diag_to_residual(diag_bound, diag_left, diag_right)
-  qq_sim <- matrix(NA_real_, nrow = length(diag_quantiles), ncol = diag_nsim)
-  bin_sim <- matrix(NA_real_, nrow = length(diag_bin_ids), ncol = diag_nsim)
-  for (j in seq_len(diag_nsim)) {
-    simulated <- diag_simulate()
-    qq_sim[, j] <- quantile(simulated, diag_quantiles, names = FALSE)
-    bin_sim[, j] <- diag_bin_mean(simulated)
-  }
-  list(observed = observed, qq_sim = qq_sim, bin_sim = bin_sim)
+  diag_to_residual(diag_bound, diag_left, diag_right)
 })()
-diag_residual <- diag_results$observed
 
+diag_fitted <- exp(diag_mu)
 diag_data <- data.frame(
   source_row = dat$source_row, season = dat$season, sex = dat$sex,
   insulin_censor = dat$insulin_censor,
   fitted_marginal_median_insulin = diag_fitted,
+  standardized_log_acth = diag_z_acth,
   marginal_randomized_quantile_residual = diag_residual
 )
 write.csv(diag_data, out("insulin_marginal_diagnostic_residuals.csv"), row.names = FALSE)
 
-# Pointwise 95% simulation envelope for the marginal residual Q-Q curve.
+# Descriptive Q-Q plot without a simulated envelope.
+diag_quantiles <- seq(0.01, 0.99, length.out = 99)
 diag_qq_data <- data.frame(
   theoretical = qnorm(diag_quantiles),
-  observed = as.numeric(quantile(diag_residual, diag_quantiles, names = FALSE)),
-  lower = apply(diag_results$qq_sim, 1, quantile, probs = 0.025),
-  upper = apply(diag_results$qq_sim, 1, quantile, probs = 0.975)
+  observed = as.numeric(quantile(diag_residual, diag_quantiles, names = FALSE))
 )
 diag_qq <- ggplot(diag_qq_data, aes(theoretical, observed)) +
-  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
   geom_abline(intercept = 0, slope = 1, color = "grey40") +
   geom_line(color = "black", linewidth = 0.7) +
   labs(
@@ -877,15 +843,20 @@ diag_qq <- ggplot(diag_qq_data, aes(theoretical, observed)) +
   publication_theme()
 save_and_print_plot(diag_qq, "insulin_marginal_diagnostic_qq.tiff")
 
-# Binned residual means avoid an uninformative dense scatter cloud.
-diag_bin_data <- data.frame(
-  fitted_median = diag_bin_center,
-  observed = diag_bin_mean(diag_residual),
-  lower = apply(diag_results$bin_sim, 1, quantile, probs = 0.025),
-  upper = apply(diag_results$bin_sim, 1, quantile, probs = 0.975)
-)
-diag_trend <- ggplot(diag_bin_data, aes(fitted_median, observed)) +
-  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#0072B2", alpha = 0.20) +
+# Common 20-quantile-bin summary for fitted insulin and standardized log-ACTH.
+diag_binned_means <- function(x, residual, transform_center = identity) {
+  breaks <- unique(as.numeric(quantile(x, seq(0, 1, length.out = 21), na.rm = TRUE)))
+  if (length(breaks) < 3L) stop("Insufficient variation for residual diagnostic bins.")
+  bins <- cut(x, breaks = breaks, include.lowest = TRUE, labels = FALSE)
+  ids <- sort(unique(bins[!is.na(bins)]))
+  data.frame(
+    center = vapply(ids, function(k) transform_center(median(x[bins == k])), numeric(1)),
+    observed = vapply(ids, function(k) mean(residual[bins == k]), numeric(1))
+  )
+}
+
+diag_bin_data <- diag_binned_means(diag_mu, diag_residual, exp)
+diag_trend <- ggplot(diag_bin_data, aes(center, observed)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
   geom_line(color = "grey25", linewidth = 0.8) +
   geom_point(color = "grey25", size = 1.8) +
@@ -897,6 +868,20 @@ diag_trend <- ggplot(diag_bin_data, aes(fitted_median, observed)) +
   ) +
   publication_theme()
 save_and_print_plot(diag_trend, "insulin_marginal_diagnostic_residual_trend.tiff")
+
+# Complementary diagnostic for remaining ACTH-related functional-form structure.
+diag_acth_bin_data <- diag_binned_means(diag_z_acth, diag_residual)
+diag_acth_trend <- ggplot(diag_acth_bin_data, aes(center, observed)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_line(color = "grey25", linewidth = 0.8) +
+  geom_point(color = "grey25", size = 1.8) +
+  labs(
+    title = "Marginal insulin residuals versus standardized log-ACTH",
+    x = "Standardized log-ACTH (SD units)",
+    y = "Mean marginal randomized quantile residual"
+  ) +
+  publication_theme()
+save_and_print_plot(diag_acth_trend, "insulin_marginal_diagnostic_residual_vs_acth.tiff")
 
 # Retain the primary scientific group check, now using marginal residuals.
 diag_groups <- ggplot(
@@ -961,11 +946,13 @@ extract_point_block <- function(name, expected_length) {
 
 beta_y_sim <- extract_block(theta, "beta_y", ncol(Xy))
 beta_acth_sim <- theta[, which(fixed_names == "beta_acth")]
+beta_acth_quad_sim <- theta[, which(fixed_names == "beta_acth_quad")]
 sigma_y_sim <- exp(theta[, which(fixed_names == "log_sigma_y")])
 tau_y_sim <- exp(theta[, which(fixed_names == "log_tau_y")])
 
 beta_y_hat <- extract_point_block("beta_y", ncol(Xy))
 beta_acth_hat <- opt$par[which(fixed_names == "beta_acth")]
+beta_acth_quad_hat <- opt$par[which(fixed_names == "beta_acth_quad")]
 sigma_y_hat <- exp(opt$par[which(fixed_names == "log_sigma_y")])
 tau_y_hat <- exp(opt$par[which(fixed_names == "log_tau_y")])
 
@@ -1183,7 +1170,8 @@ for (chunk_number in seq_along(acth_starts)) {
   first <- acth_starts[chunk_number]
   index <- first:min(first + ACTH_CHUNK_SIZE - 1L, length(z_acth))
 
-  acth_eta_sim <- outer(beta_acth_sim, z_acth[index], "*")
+  acth_eta_sim <- outer(beta_acth_sim, z_acth[index], "*") +
+    outer(beta_acth_quad_sim, z_acth[index]^2, "*")
   age_eta_sim <- outer(age_beta_sim, dat$age_scaled[index], "*")
   covariate_eta_sim <- acth_eta_sim + age_eta_sim + breed_eta_sim[, breed_index[index], drop = FALSE]
   median_multiplier_sim <- median_multiplier_sim + rowSums(exp(covariate_eta_sim))
@@ -1194,6 +1182,7 @@ for (chunk_number in seq_along(acth_starts)) {
   }
 
   acth_eta_hat <- beta_acth_hat * z_acth[index] +
+    beta_acth_quad_hat * z_acth[index]^2 +
     age_beta_hat * dat$age_scaled[index] + breed_eta_hat[breed_index[index]]
   median_multiplier_hat_sum <- median_multiplier_hat_sum + sum(exp(acth_eta_hat))
   for (cell in seq_len(nrow(cell_grid))) {
@@ -1607,6 +1596,7 @@ insulin_reconstructed <- dat$insulin
 mu_insulin <- as.vector(
   Xy %*% beta_y_hat +
     beta_acth_hat * ((latent_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE) +
+    beta_acth_quad_hat * ((latent_log_acth - LOG_ACTH_CENTER) / LOG_ACTH_SCALE)^2 +
     full$u_y[dat$animal + 1L]
 )
 sigma_insulin <- as.numeric(sigma_y_hat)
@@ -1870,7 +1860,7 @@ save_and_print_plot(supp_violin_season_plot,
 
 # Interpretation notes
 
-The insulin coefficients are on the log-median scale. Age enters both submodels as a standardized main effect (per 1 SD of age). Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The ACTH coefficient is the change in log median insulin associated with a one-standard-deviation increase in log-ACTH, using centering and scaling constants calculated from exact ACTH observations only.
+The insulin coefficients are on the log-median scale. Age enters both submodels as a standardized main effect (per 1 SD of age). Breed enters the insulin model as a categorical main effect, with the first observed factor level as reference; it does not enter the ACTH submodel. The insulin submodel includes linear and quadratic standardized log-ACTH terms, using centering and scaling constants calculated from exact ACTH observations only. With z denoting standardized log-ACTH, the ACTH contribution is beta_acth * z + beta_acth_quad * z^2; its slope is beta_acth + 2 * beta_acth_quad * z, so neither coefficient alone represents a constant multiplicative effect across ACTH values.
 
 Predicted medians are population-standardized averages of conditional medians over the empirical joint ACTH, breed, and age distribution, not arithmetic means. Season-specific predictions use the observed overall sex distribution, and sex-specific predictions use the observed overall season distribution. Pairwise ratios compare these standardized predicted medians and are not odds ratios.
 
